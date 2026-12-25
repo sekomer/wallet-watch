@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{Wallet, Watched};
 use crate::log;
+use crate::networks::Network;
 use crate::rpc::{Client, Error, Result, Transport, host};
 use crate::watch::{Snapshot, Transfer};
 
@@ -20,11 +21,15 @@ const MAX_LOG_QUERIES: u32 = 40;
 const MAX_RECHECK_QUERIES: u32 = 5;
 /// How many of the newest blocks stay in line to be asked again while nothing proves an endpoint.
 const UNPROVEN_BLOCKS: u64 = 1000;
+/// How long a second opinion on empty answers may hold up a round.
+const CROSS_CHECK_BUDGET: Duration = Duration::from_secs(5);
 const PROOF_LIFETIME: Duration = Duration::from_secs(3600);
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(30);
 const MAX_BACKOFF: Duration = Duration::from_secs(600);
 const LOGS_BACKOFF: Duration = Duration::from_secs(300);
+
+const MISSING_TRANSFER: Error = Error::Malformed("answer: a transfer that exists is missing");
 
 struct Endpoint {
     url: String,
@@ -48,6 +53,8 @@ pub struct Pool {
     current: usize,
     /// Where asking an unproven endpoint again goes on, so that it reaches every block in turn.
     recheck: u64,
+    /// So many unproven blocks are worth asking a second endpoint: about five minutes.
+    cross_check_after: u64,
 }
 
 pub struct Logs {
@@ -129,8 +136,8 @@ impl<'a> Round<'a> {
 }
 
 impl Pool {
-    pub fn new(network: &str, chain_id: Option<u64>, urls: &[String], now: Instant) -> Self {
-        let endpoints = urls.iter().map(|url| Endpoint {
+    pub fn new(network: &Network, now: Instant) -> Self {
+        let endpoints = network.rpcs.iter().map(|url| Endpoint {
             url: url.clone(),
             verified: false,
             failures: 0,
@@ -141,11 +148,12 @@ impl Pool {
             logs_proven_at: None,
         });
         Self {
-            network: network.to_owned(),
-            chain_id,
+            network: network.name.clone(),
+            chain_id: network.chain_id,
             endpoints: endpoints.collect(),
             current: 0,
             recheck: 0,
+            cross_check_after: network.lookback,
         }
     }
 
@@ -270,9 +278,7 @@ impl Pool {
         let mut next = from;
         let mut transfers = Vec::new();
         let mut last_error = Some("no endpoint".to_owned());
-        for index in self.order(round.now, |endpoint| {
-            endpoint.retry_at.max(endpoint.logs_retry_at)
-        }) {
+        for index in self.log_order(round.now) {
             let start = next;
             let result = self.verify(index, round);
             let endpoint = &mut self.endpoints[index];
@@ -283,24 +289,86 @@ impl Pool {
                     endpoint.read_logs(round, wallets, blocks, MAX_LOG_QUERIES, &mut transfers)
                 });
             coverage.add(start..next, endpoint.logs_proven_at.is_some());
-            let Err(error) = result else {
-                endpoint.logs_failing = false;
-                last_error = None;
-                self.recheck(index, round, wallets, from, &mut coverage, &mut transfers);
-                break;
-            };
-            endpoint.logs_retry_at = round.now + LOGS_BACKOFF;
-            endpoint.logs_proven_at = None;
-            let error = format!("{}: transfer logs: {error}", host(&endpoint.url));
-            if !std::mem::replace(&mut endpoint.logs_failing, true) {
-                log!("warning: {}: {error}", self.network);
+            if let Err(error) = result {
+                last_error = Some(self.logs_failed(index, round.now, &error));
+                continue;
             }
-            last_error = Some(error);
+            endpoint.logs_failing = false;
+            last_error = None;
+            if endpoint.logs_proven_at.is_some() || self.endpoints.len() == 1 {
+                self.recheck(index, round, wallets, from, &mut coverage, &mut transfers);
+            } else {
+                self.cross_check(index, round, wallets, &mut coverage, &mut transfers);
+            }
+            break;
         }
         Logs {
             transfers,
             coverage,
             error: last_error,
+        }
+    }
+
+    /// Leaves the logs of an endpoint alone for a while.
+    fn logs_failed(&mut self, index: usize, now: Instant, error: &Error) -> String {
+        let endpoint = &mut self.endpoints[index];
+        endpoint.logs_retry_at = now + LOGS_BACKOFF;
+        endpoint.logs_proven_at = None;
+        let error = format!("{}: transfer logs: {error}", host(&endpoint.url));
+        if !std::mem::replace(&mut endpoint.logs_failing, true) {
+            log!("warning: {}: {error}", self.network);
+        }
+        error
+    }
+
+    /// Asks another endpoint for the unproven blocks, a few minutes of them at a time. They are
+    /// settled when it agrees that there is nothing, or shows what `suspect` left out. While no
+    /// other endpoint answers, they stay open. Two endpoints that both hide their logs are believed.
+    fn cross_check(
+        &mut self,
+        suspect: usize,
+        round: Round,
+        wallets: &[Wallet],
+        coverage: &mut Coverage,
+        transfers: &mut Vec<Transfer>,
+    ) {
+        let open = coverage.unproven.clone();
+        if open.end.saturating_sub(open.start) < self.cross_check_after {
+            return;
+        }
+        let round = Round {
+            deadline: round.deadline.min(Instant::now() + CROSS_CHECK_BUDGET),
+            ..round
+        };
+        let known = transfers.len();
+        let mut next = open.start;
+        for index in self.log_order(round.now) {
+            if index == suspect {
+                continue;
+            }
+            let result = self.verify(index, round).and_then(|()| {
+                let blocks = (&mut next, open.end - 1);
+                self.endpoints[index].read_logs(
+                    round,
+                    wallets,
+                    blocks,
+                    MAX_RECHECK_QUERIES,
+                    transfers,
+                )
+            });
+            match result {
+                Ok(()) => {
+                    self.endpoints[index].logs_failing = false;
+                    break;
+                }
+                Err(error) => {
+                    self.logs_failed(index, round.now, &error);
+                }
+            }
+        }
+        coverage.add(open.start..next, true);
+        if transfers.len() > known {
+            self.logs_failed(suspect, round.now, &MISSING_TRANSFER);
         }
     }
 
@@ -338,6 +406,9 @@ impl Pool {
             }
         }
         // On a quiet network there may never be a proof, so the oldest blocks are let go in time.
+        // This is the limit of a network with a single endpoint: if that one hides its logs and no
+        // block near the head has a transfer to test it with, transfers of unknown tokens are
+        // missed. Coins and TOKENS are not affected, since their balances are watched.
         if endpoint.logs_proven_at.is_none() {
             let oldest = (coverage.scanned + 1).saturating_sub(UNPROVEN_BLOCKS);
             coverage.unproven.start = coverage.unproven.start.max(oldest);
@@ -356,6 +427,12 @@ impl Pool {
         } else {
             ready
         }
+    }
+
+    fn log_order(&self, now: Instant) -> Vec<usize> {
+        self.order(now, |endpoint| {
+            endpoint.retry_at.max(endpoint.logs_retry_at)
+        })
     }
 
     /// One line for `--check`: where the state came from, and whether logs are proven there.
@@ -446,9 +523,7 @@ fn prove_logs(client: Client, newest: u64) -> Result<bool> {
     if client.finds(&known)? {
         Ok(true)
     } else {
-        Err(Error::Malformed(
-            "answer: a transfer that exists is missing",
-        ))
+        Err(MISSING_TRANSFER)
     }
 }
 

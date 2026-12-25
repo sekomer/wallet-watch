@@ -74,8 +74,7 @@ impl Health {
 
 impl Monitor {
     pub fn new(watched: Watched, now: Instant) -> Self {
-        let network = &watched.network;
-        let pool = Pool::new(&network.name, network.chain_id, &network.rpcs, now);
+        let pool = Pool::new(&watched.network, now);
         let health = || Health {
             last_good: now,
             warned: false,

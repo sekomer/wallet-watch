@@ -401,6 +401,76 @@ fn empty_answers_nobody_could_verify_are_asked_again_elsewhere() {
 }
 
 #[test]
+fn a_quiet_network_checks_empty_answers_with_a_second_endpoint() {
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.set(
+        A,
+        Faults {
+            empty_logs: true,
+            ..Faults::default()
+        },
+    );
+    setup.world.chain.borrow_mut().busy = false;
+    setup.round();
+    setup.world.transfer(1002, 1, SPAM, STRANGER, WALLET, 1);
+    for _ in 0..40 {
+        setup.world.mine(30);
+        setup.round();
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+    assert_eq!(
+        setup.monitor.describe_endpoints(),
+        "state: a.example, logs: b.example"
+    );
+}
+
+#[test]
+fn empty_answers_wait_for_a_second_endpoint_that_is_down() {
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.set(
+        A,
+        Faults {
+            empty_logs: true,
+            ..Faults::default()
+        },
+    );
+    let down = Faults {
+        down: true,
+        ..Faults::default()
+    };
+    setup.world.set(B, down);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.round();
+    setup.world.transfer(1002, 1, SPAM, STRANGER, WALLET, 1);
+    for _ in 0..40 {
+        setup.world.mine(30);
+        setup.round();
+    }
+    setup.inbox.none();
+    setup.world.set(B, Faults::default());
+    for _ in 0..10 {
+        setup.world.mine(30);
+        setup.round();
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+}
+
+#[test]
+fn the_second_endpoint_is_asked_only_now_and_then() {
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.round();
+    setup.world.calls.borrow_mut().clear();
+    for _ in 0..40 {
+        setup.world.mine(10);
+        setup.round();
+    }
+    setup.inbox.none();
+    // 400 blocks, and a look-back of 100
+    assert_eq!(setup.world.count(B, "eth_getLogs") / 2, 4);
+}
+
+#[test]
 fn log_queries_shrink_to_the_range_the_endpoint_accepts() {
     let mut setup = Setup::new(&[A]);
     setup.world.set(
