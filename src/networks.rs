@@ -1,6 +1,6 @@
 //! The built-in networks.
 
-/// How far back the first round looks when nothing better is known.
+/// How far back the first round looks on a network whose block time is unknown.
 pub const DEFAULT_LOOKBACK: u64 = 100;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,7 +12,8 @@ pub struct Network {
     pub explorer: String,
     /// `None` for a network added through settings: the first endpoint that answers sets it.
     pub chain_id: Option<u64>,
-    /// Blocks the first round looks back, so moves during a restart are still reported.
+    /// Blocks the first round looks back, so moves during a restart are still reported. About five
+    /// minutes: enough for a redeploy, with few repeats.
     pub lookback: u64,
     pub rpcs: Vec<String>,
 }
@@ -33,7 +34,7 @@ pub fn built_in() -> Vec<Network> {
             1,
             "ETH",
             "https://etherscan.io",
-            DEFAULT_LOOKBACK,
+            25,
             &[
                 "https://gateway.tenderly.co/public/mainnet",
                 "https://eth-mainnet.public.blastapi.io",
@@ -44,13 +45,12 @@ pub fn built_in() -> Vec<Network> {
                 "https://ethereum-rpc.publicnode.com",
             ],
         ),
-        // sub-second to one-second blocks: 100 of them would not cover a redeploy
         network(
             "sei",
             1329,
             "SEI",
             "https://seiscan.io",
-            600,
+            650,
             &["https://evm-rpc.sei-apis.com"],
         ),
         network(
@@ -66,7 +66,7 @@ pub fn built_in() -> Vec<Network> {
             1100,
             "DYM",
             "https://dym.fyi",
-            DEFAULT_LOOKBACK,
+            60,
             &[
                 "https://evm-rpc.dymension.node75.org",
                 "https://rollapp.jrpc.cumulo.com.es",
