@@ -314,10 +314,10 @@ impl Endpoint {
 /// Some endpoints answer every log query with an empty list and no error. This takes a transfer
 /// that a receipt proves and asks for it through the kind of query the service depends on.
 ///
-/// `Ok(false)` means that the block has no transfer to test with, which is normal on a quiet
-/// network and says nothing about the endpoint.
-fn prove_logs(client: Client, block: u64) -> Result<bool> {
-    let known = match client.sample_transfer(block) {
+/// `Ok(false)` means that there was no transfer to test with, which is normal on a quiet network
+/// and says nothing about the endpoint.
+fn prove_logs(client: Client, newest: u64) -> Result<bool> {
+    let known = match client.sample_transfer(newest) {
         Ok(Some(known)) => known,
         Err(error @ (Error::Transport(_) | Error::Http(_))) => return Err(error),
         Ok(None) | Err(_) => return Ok(false),

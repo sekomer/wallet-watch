@@ -333,22 +333,23 @@ impl Client<'_> {
         Ok(transfers)
     }
 
-    /// One `Transfer` that a receipt in this block proves, if a few of its transactions have one.
-    pub fn sample_transfer(&self, block: u64) -> Result<Option<Transfer>> {
-        const SAMPLE: usize = 10;
-        let replies = self.batch(&[Call::new(
-            "eth_getBlockByNumber",
-            json!([tag(block), false]),
-        )])?;
-        let hashes = replies[0]
-            .get("transactions")
-            .and_then(Value::as_array)
-            .ok_or(Error::Malformed("block"))?;
-        let calls: Vec<Call> = hashes
-            .iter()
-            .take(SAMPLE)
-            .map(|hash| Call::new("eth_getTransactionReceipt", json!([hash])))
+    /// One `Transfer` that a receipt proves, if a few transactions of the newest blocks have one.
+    pub fn sample_transfer(&self, newest: u64) -> Result<Option<Transfer>> {
+        const BLOCKS: u64 = 5;
+        const RECEIPTS: usize = 10;
+        let blocks: Vec<Call> = (newest.saturating_sub(BLOCKS - 1)..=newest)
+            .rev()
+            .map(|block| Call::new("eth_getBlockByNumber", json!([tag(block), false])))
             .collect();
+        let mut calls = Vec::new();
+        for block in self.batch(&blocks)? {
+            let hashes = block.get("transactions").and_then(Value::as_array);
+            for hash in hashes.ok_or(Error::Malformed("block"))? {
+                if calls.len() < RECEIPTS {
+                    calls.push(Call::new("eth_getTransactionReceipt", json!([hash])));
+                }
+            }
+        }
         for receipt in self.batch(&calls)? {
             let logs = receipt.get("logs").and_then(Value::as_array);
             for log in logs.ok_or(Error::Malformed("receipt"))? {

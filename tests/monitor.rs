@@ -344,6 +344,20 @@ fn a_quiet_network_does_not_fail_the_logs_check() {
 }
 
 #[test]
+fn a_transfer_a_few_blocks_back_proves_the_logs_of_a_quiet_network() {
+    let mut setup = Setup::new(&[A]);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.world.transfer(996, 1, SPAM, STRANGER, STRANGER, 1);
+    setup.round();
+    assert!(
+        setup
+            .monitor
+            .describe_endpoints()
+            .ends_with("logs: a.example")
+    );
+}
+
+#[test]
 fn empty_answers_nobody_could_verify_are_asked_again_elsewhere() {
     // On a quiet network an endpoint that hides logs looks healthy at first. Once a block shows
     // a transfer it is found out, and the blocks it answered for are read from another one.
