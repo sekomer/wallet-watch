@@ -97,7 +97,7 @@ WATCH='example:0x1111111111111111111111111111111111111111=Main'
 - Movements are read about once per round, so about a minute late by default.
 - A coin amount that arrives and leaves within one round and nets to zero shows up only through the nonce, and only if your wallet sent the outgoing transaction.
 - ERC-1155 transfers are not covered.
-- After a restart it looks back only about 100 blocks. Anything older that happened while it was down is not reported as a transaction.
+- After a restart it looks back only a limited number of blocks (100 to 600, roughly 5 to 20 minutes on the built-in networks), less if the endpoint no longer serves that state. Older movements from the downtime are not reported as transactions.
 - Free public RPC endpoints can throttle or fail. It rotates between them and warns you if a network has had no working endpoint for 10 minutes.
 
 ## Development
