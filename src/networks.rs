@@ -18,6 +18,15 @@ pub struct Network {
     pub rpcs: Vec<String>,
 }
 
+impl Network {
+    /// Blocks whose logs are asked again in the next rounds: about two and a half minutes. The log
+    /// index of an endpoint can be behind its head without saying so, and a small reorg can move
+    /// logs. An index that is further behind than this loses transfers of unknown tokens.
+    pub fn log_overlap(&self) -> u64 {
+        self.lookback / 2
+    }
+}
+
 pub fn built_in() -> Vec<Network> {
     let network =
         |name: &str, chain_id, coin: &str, explorer: &str, lookback, rpcs: &[&str]| Network {

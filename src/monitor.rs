@@ -19,8 +19,6 @@ const ROUND_BUDGET: Duration = Duration::from_secs(45);
 /// How long an alert may wait for its transaction links.
 const ENRICH_BUDGET: Duration = Duration::from_secs(5);
 const OUTAGE: Duration = Duration::from_secs(600);
-/// Blocks asked again in the next round: a node can index logs late, or a small reorg can move them.
-const LOG_OVERLAP: u64 = 10;
 const MAX_CACHED_TOKENS: usize = 256;
 
 /// Everything a network remembers between rounds.
@@ -183,8 +181,9 @@ impl Monitor {
             }
         };
 
+        let overlap = self.watched.network.log_overlap();
         let from = match self.state {
-            Some(_) => (logs_covered + 1).saturating_sub(LOG_OVERLAP),
+            Some(_) => (logs_covered + 1).saturating_sub(overlap),
             None => logs_covered + 1,
         };
         let logs = self
@@ -217,7 +216,7 @@ impl Monitor {
                 transfers.push(transfer);
             }
         }
-        reported.retain(|_, block| *block + LOG_OVERLAP > logs_covered);
+        reported.retain(|_, block| *block + overlap > logs_covered);
 
         let movements = diff(&self.watched, &before, &now, &transfers);
         if !movements.is_empty() {

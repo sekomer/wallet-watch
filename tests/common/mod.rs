@@ -48,6 +48,8 @@ pub struct Faults {
     /// Is behind for log queries only, as when a load balancer picks another node.
     pub logs_behind: u64,
     pub no_blocks: bool,
+    /// Has no logs yet for this many of its newest blocks, and does not say so.
+    pub index_behind: u64,
 }
 
 pub struct Chain {
@@ -299,7 +301,10 @@ impl Chain {
         if faults.empty_logs {
             return Ok(json!([]));
         }
-        let mut logs = self.logs_in(from, to.min(self.head - faults.logs_behind));
+        let mut logs = self.logs_in(
+            from,
+            to.min(self.head - faults.logs_behind - faults.index_behind),
+        );
         logs.retain(|log| {
             let wanted = filter["topics"].as_array().unwrap().iter().enumerate();
             wanted.into_iter().all(|(position, wanted)| match wanted {

@@ -740,6 +740,34 @@ fn a_transfer_that_is_indexed_late_is_still_reported_once() {
 }
 
 #[test]
+fn a_log_index_that_falls_behind_the_head_loses_nothing() {
+    let mut setup = started(&[A]);
+    setup.world.mine(50);
+    setup.world.set(
+        A,
+        Faults {
+            index_behind: 40,
+            ..Faults::default()
+        },
+    );
+    setup.world.transfer(1015, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.transfer(1005, 2, SPAM, STRANGER, WALLET, 1);
+    setup.round();
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(2)]);
+    assert!(!message.text.contains(&hash(1)));
+    setup.world.set(A, Faults::default());
+    for _ in 0..3 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    // the one that was reported before is read again, but not sent again
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(1)]);
+    assert!(!message.text.contains(&hash(2)));
+}
+
+#[test]
 fn an_outage_gives_one_warning_and_one_recovery() {
     let mut setup = started(&[A]);
     setup.world.set(
