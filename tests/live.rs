@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use wallet_watch::config::{Config, Env, Watched};
 use wallet_watch::monitor::Monitor;
-use wallet_watch::rpc::{Client, Http};
+use wallet_watch::rpc::{Client, Error, Http};
 
 /// The same contract on nearly every EVM network.
 const MULTICALL3: &str = "0xca11bde05977b3631167028862be2a173976ca11";
@@ -32,7 +32,10 @@ fn check(network: &str) {
             client.accounts(&watched.wallets, &watched.tokens, head - 3)
         });
         println!("{url}: {read:?}");
-        if let Err(error) = read {
+        // being throttled is normal on a free endpoint and says nothing about this code
+        if let Err(error) = read
+            && error != Error::Http(429)
+        {
             broken.push(format!("{url}: {error}"));
         }
     }
