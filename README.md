@@ -1,0 +1,121 @@
+# wallet-watch
+
+A small always-on service that sends you a Telegram message when a wallet you watch sends or receives something on an EVM network.
+
+I wanted a phone notification without running anything heavy, so this is one little Rust binary that fits on the cheapest hosting plan.
+
+## How it works
+
+Every round (once a minute by default) it asks each network what changed since the last block it checked:
+
+- balances and nonces of your wallets catch the native coin
+- `Transfer` events catch tokens
+
+It alerts first and looks for the transaction second, so a slow or limited endpoint costs you the transaction link, not the alert. Between rounds it sleeps.
+
+## Minimal on purpose
+
+One thread, no async runtime, no database, nothing written to disk, and almost no logs.
+
+<!-- footprint -->
+
+## Telegram setup
+
+1. Open [@BotFather](https://t.me/BotFather), send `/newbot` and follow the prompts. You get a bot token.
+2. Open your new bot and press **Start**. A bot can't message you until you do.
+3. Find your chat id. These commands keep the token out of your shell history and the process list:
+
+   ```sh
+   read -rs TOKEN    # paste the token, press Enter
+   printf 'url = "https://api.telegram.org/bot%s/getUpdates"\n' "$TOKEN" | curl -s -K -
+   unset TOKEN
+   ```
+
+   Look for `"chat":{"id":...}` in the reply. If the result is empty, send your bot a message and run it again.
+
+## Settings
+
+Everything comes from environment variables. See [.env.example](.env.example).
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `TELEGRAM_TOKEN` | yes | Bot token from BotFather |
+| `TELEGRAM_CHAT_ID` | yes | Chat that receives the messages |
+| `WATCH` | yes | `network:0xaddress` or `network:0xaddress=Label`, separated by commas or new lines |
+| `TOKENS` | no | Known tokens as `network:0xcontract=SYMBOL:decimals`. Their balances are checked directly |
+| `POLL_SECONDS` | no | Seconds between rounds. Default 60, minimum 10 |
+| `NETWORK_<NAME>` | no | `COIN\|explorer url\|rpc1,rpc2`. Adds a network or replaces a built-in one |
+
+Token transfers that are not listed in `TOKENS` arrive as silent notifications marked "unknown token", so airdrop spam doesn't buzz your phone.
+
+## Running
+
+Locally:
+
+```sh
+cp .env.example .env    # then fill it in
+set -a; . ./.env; set +a
+cargo run --release -- --check   # one round, prints balances, sends nothing
+cargo run --release
+```
+
+If a value contains spaces or `|`, quote it for the shell. Docker's `--env-file` takes quotes literally, so leave them out there.
+
+With Docker:
+
+```sh
+docker build -t wallet-watch .
+docker run -d --restart unless-stopped --env-file .env wallet-watch
+```
+
+On [Railway](https://railway.com):
+
+1. Create a service from your copy of this repo. The `Dockerfile` is picked up automatically.
+2. Add the variables in the service's **Variables** tab.
+3. It is an always-on worker: no public domain, no port, no healthcheck. Keep one replica, or you get every message twice.
+
+## Networks
+
+Built in:
+
+| Name | Coin |
+| --- | --- |
+| `ethereum` | ETH |
+| `sei` | SEI |
+| `megaeth` | ETH |
+| `dymension` | DYM |
+
+Add another EVM network with a variable, then use its lowercase name in `WATCH`:
+
+```sh
+NETWORK_EXAMPLE='ETH|https://explorer.example.com|https://rpc1.example.com,https://rpc2.example.com'
+WATCH='example:0x1111111111111111111111111111111111111111=Main'
+```
+
+## Known limits
+
+- Movements are read about once per round, so about a minute late by default.
+- A coin amount that arrives and leaves within one round and nets to zero shows up only through the nonce, and only if your wallet sent the outgoing transaction.
+- ERC-1155 transfers are not covered.
+- After a restart it looks back only about 100 blocks. Anything older that happened while it was down is not reported as a transaction.
+- Free public RPC endpoints can throttle or fail. It rotates between them and warns you if a network has had no working endpoint for 10 minutes.
+
+## Development
+
+Git hooks are managed by [lefthook](https://github.com/evilmartians/lefthook), with [gitleaks](https://github.com/gitleaks/gitleaks) scanning for secrets:
+
+```sh
+brew install lefthook gitleaks
+lefthook install
+```
+
+Committing runs gitleaks, rejects `.env` files, and checks formatting and clippy. Pushing runs the tests.
+
+```sh
+cargo test --locked                # offline
+cargo test --locked -- --ignored   # live tests against public endpoints
+```
+
+## License
+
+[MIT](LICENSE)
