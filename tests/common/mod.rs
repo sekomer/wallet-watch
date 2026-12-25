@@ -41,6 +41,8 @@ pub struct Faults {
     pub slow_log_range: Option<u64>,
     /// Has no state older than this many blocks.
     pub history: Option<u64>,
+    /// What it says then, in place of a refusal that names the reason.
+    pub history_error: Option<&'static str>,
     /// Is this many blocks behind.
     pub behind: u64,
     /// Is behind for log queries only, as when a load balancer picks another node.
@@ -215,7 +217,7 @@ impl Chain {
                 return Err(refused("header not found"));
             }
             if faults.history.is_some_and(|history| block + history < head) {
-                return Err(refused("missing trie node"));
+                return Err(refused(faults.history_error.unwrap_or("missing trie node")));
             }
             Ok(block)
         };

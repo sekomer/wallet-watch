@@ -43,6 +43,27 @@ impl fmt::Display for Error {
     }
 }
 
+impl Error {
+    /// Whether the endpoint says that it no longer keeps the state of a block. Nodes word this
+    /// differently. What is not listed here counts as a failure that may pass.
+    pub fn is_missing_history(&self) -> bool {
+        const WORDINGS: [&str; 7] = [
+            "missing trie node",
+            "historical state",
+            "pruned",
+            "pruning",
+            "changeset",
+            "lowest height",
+            "archive",
+        ];
+        let Self::Rpc { message, .. } = self else {
+            return false;
+        };
+        let message = message.to_ascii_lowercase();
+        WORDINGS.iter().any(|wording| message.contains(wording))
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Debug)]

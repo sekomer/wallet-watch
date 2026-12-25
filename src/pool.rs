@@ -45,12 +45,6 @@ pub struct Pool {
     current: usize,
 }
 
-pub struct Reading {
-    pub now: Snapshot,
-    /// The state some blocks earlier, read in the first round only.
-    pub earlier: Option<Snapshot>,
-}
-
 pub struct Logs {
     pub transfers: Vec<Transfer>,
     /// Every block up to this one is covered.
@@ -103,32 +97,24 @@ impl Pool {
 
     /// Reads all balances at one block newer than `known`.
     ///
-    /// `Ok(None)` means that endpoints answer but none has a newer block. Without `known`, the
-    /// state `lookback` blocks earlier is read too, from an endpoint that still has it if any does.
+    /// `Ok(None)` means that endpoints answer but none has a newer block.
     pub fn read_state(
         &mut self,
         round: Round,
         watched: &Watched,
         known: Option<u64>,
-    ) -> std::result::Result<Option<Reading>, String> {
+    ) -> std::result::Result<Option<Snapshot>, String> {
         let mut last_error = None;
-        let mut without_history = None;
         for index in self.order(round.now, |endpoint| endpoint.retry_at) {
             let result = self.read_state_from(index, round, watched, known);
             let endpoint = &mut self.endpoints[index];
             match result {
-                Ok(reading) => {
+                Ok(snapshot) => {
                     endpoint.failures = 0;
-                    match reading {
-                        Some(reading) if known.is_none() && reading.earlier.is_none() => {
-                            without_history.get_or_insert((index, reading));
-                        }
-                        Some(reading) => {
-                            self.current = index;
-                            return Ok(Some(reading));
-                        }
-                        // this one may be stuck: ask the others
-                        None => {}
+                    // without a new block this one may be stuck: ask the others
+                    if snapshot.is_some() {
+                        self.current = index;
+                        return Ok(snapshot);
                     }
                 }
                 Err(error) => {
@@ -144,14 +130,36 @@ impl Pool {
                 }
             }
         }
-        match (without_history, last_error) {
-            (Some((index, reading)), _) => {
-                self.current = index;
-                Ok(Some(reading))
+        last_error.map_or(Ok(None), Err)
+    }
+
+    /// Reads all balances at an older block, from any endpoint that still has them.
+    ///
+    /// `Ok(None)` means that every endpoint says it does not. One that fails in another way, or is
+    /// being left alone after a failure, may still have them, and that is an error.
+    pub fn read_history(
+        &mut self,
+        round: Round,
+        watched: &Watched,
+        block: u64,
+    ) -> std::result::Result<Option<Snapshot>, String> {
+        let ready = self.order(round.now, |endpoint| endpoint.retry_at);
+        let resting = (0..self.endpoints.len()).find(|index| !ready.contains(index));
+        let mut problem =
+            resting.map(|index| format!("{}: failed earlier", host(&self.endpoints[index].url)));
+        for index in ready {
+            let verified = self.verify(index, round);
+            let client = round.client(&self.endpoints[index].url);
+            match verified.and_then(|()| read_snapshot(client, watched, block)) {
+                Ok(snapshot) => {
+                    self.current = index;
+                    return Ok(Some(snapshot));
+                }
+                Err(error) if error.is_missing_history() => {}
+                Err(error) => problem = Some(format!("{}: {error}", host(client.url))),
             }
-            (None, Some(error)) => Err(error),
-            (None, None) => Ok(None),
         }
+        problem.map_or(Ok(None), Err)
     }
 
     fn read_state_from(
@@ -160,7 +168,7 @@ impl Pool {
         round: Round,
         watched: &Watched,
         known: Option<u64>,
-    ) -> Result<Option<Reading>> {
+    ) -> Result<Option<Snapshot>> {
         let head = self.verified_head(index, round)?;
         let block = head.saturating_sub(HEAD_MARGIN);
         if block == 0 {
@@ -170,16 +178,14 @@ impl Pool {
             return Ok(None);
         }
         let client = round.client(&self.endpoints[index].url);
-        let read = |block| -> Result<Snapshot> {
-            let accounts = client.accounts(&watched.wallets, &watched.tokens, block)?;
-            Ok(Snapshot { block, accounts })
-        };
-        let now = read(block)?;
-        let earlier = match known {
-            Some(_) => None,
-            None => read(block.saturating_sub(watched.network.lookback)).ok(),
-        };
-        Ok(Some(Reading { now, earlier }))
+        read_snapshot(client, watched, block).map(Some)
+    }
+
+    fn verify(&mut self, index: usize, round: Round) -> Result<()> {
+        if self.endpoints[index].verified {
+            return Ok(());
+        }
+        self.verified_head(index, round).map(drop)
     }
 
     /// The head block, once the endpoint is known to serve the right chain.
@@ -201,11 +207,7 @@ impl Pool {
         for index in self.order(round.now, |endpoint| {
             endpoint.retry_at.max(endpoint.logs_retry_at)
         }) {
-            let result = if self.endpoints[index].verified {
-                Ok(())
-            } else {
-                self.verified_head(index, round).map(drop)
-            };
+            let result = self.verify(index, round);
             let endpoint = &mut self.endpoints[index];
             let result = result
                 .and_then(|()| endpoint.read_logs(round, wallets, &mut next, to, &mut transfers));
@@ -309,6 +311,11 @@ impl Endpoint {
         *next = (*next).max(block.saturating_sub(UNPROVEN_BLOCKS));
         Ok(())
     }
+}
+
+fn read_snapshot(client: Client, watched: &Watched, block: u64) -> Result<Snapshot> {
+    let accounts = client.accounts(&watched.wallets, &watched.tokens, block)?;
+    Ok(Snapshot { block, accounts })
 }
 
 /// Some endpoints answer every log query with an empty list and no error. This takes a transfer

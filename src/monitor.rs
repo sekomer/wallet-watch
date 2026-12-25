@@ -8,7 +8,7 @@ use crate::address::Address;
 use crate::config::Watched;
 use crate::enrich::{self, TokenInfo};
 use crate::log;
-use crate::pool::{Pool, Reading, Round};
+use crate::pool::{Pool, Round};
 use crate::report::{self, Details};
 use crate::rpc::Transport;
 use crate::telegram::{Message, Notifier, split};
@@ -32,9 +32,19 @@ struct State {
     reported: HashMap<(String, u64), u64>,
 }
 
+/// The first good read, kept until the state from before it is known. The look-back must not move
+/// along with the head while it is being repeated.
+struct Start {
+    since: Instant,
+    /// The block to look back to.
+    from: u64,
+    first: Snapshot,
+}
+
 pub struct Monitor {
     watched: Watched,
     pool: Pool,
+    start: Option<Start>,
     state: Option<State>,
     /// The state to adopt once `outbox` is empty.
     next: Option<State>,
@@ -75,6 +85,7 @@ impl Monitor {
         Self {
             watched,
             pool,
+            start: None,
             state: None,
             next: None,
             outbox: VecDeque::new(),
@@ -95,14 +106,14 @@ impl Monitor {
             now,
             deadline: Instant::now() + ROUND_BUDGET,
         };
-        let known = self.state.as_ref().map(|state| state.snapshot.block);
+        let known = self.latest().map(|snapshot| snapshot.block);
         let name = self.watched.network.name.clone();
         let problem = match self.pool.read_state(round, &self.watched, known) {
-            Ok(Some(reading)) => {
+            Ok(Some(snapshot)) => {
                 if self.rpc_health.good(now) {
                     self.notice(format!("{name}: watching again"));
                 }
-                self.process(round, reading);
+                self.process(round, snapshot);
                 return;
             }
             Ok(None) => "endpoints answer but have no new block".to_owned(),
@@ -118,21 +129,58 @@ impl Monitor {
         }
     }
 
-    fn process(&mut self, round: Round, reading: Reading) {
-        let Reading { now, earlier } = reading;
+    /// What a watch that has just started compares with: older balances, and the block from which
+    /// transfers are read. `None` means to try again next round.
+    ///
+    /// Only an endpoint that no longer has the old balances is a reason to do without them.
+    /// Anything else may pass, and going on would lose the moves made while the service was down.
+    fn look_back(&mut self, round: Round, now: &Snapshot) -> Option<(Snapshot, u64)> {
+        let lookback = self.watched.network.lookback;
+        let start = self.start.get_or_insert_with(|| Start {
+            since: round.now,
+            from: now.block.saturating_sub(lookback),
+            first: now.clone(),
+        });
+        let (since, from) = (start.since, start.from);
+        let first = start.first.clone();
+        let name = &self.watched.network.name;
+        match self.pool.read_history(round, &self.watched, from) {
+            Ok(earlier) => Some((earlier.unwrap_or(first), from)),
+            Err(problem) if round.now.saturating_duration_since(since) < OUTAGE => {
+                // one line per start, not one per round
+                if since == round.now {
+                    log!("warning: {name}: balances from before the start: {problem}");
+                }
+                None
+            }
+            Err(problem) => {
+                self.notice(format!(
+                    "{name}: balances from before the start unreadable for {} minutes, moves before \
+                     block {} may be missing (last problem: {problem})",
+                    OUTAGE.as_secs() / 60,
+                    first.block
+                ));
+                Some((first, from))
+            }
+        }
+    }
+
+    fn process(&mut self, round: Round, now: Snapshot) {
         let name = self.watched.network.name.clone();
-        let lookback = now.block.saturating_sub(self.watched.network.lookback);
         let (before, logs_covered, mut reported) = match &self.state {
             Some(state) => (
                 state.snapshot.clone(),
                 state.logs_covered,
                 state.reported.clone(),
             ),
-            None => (
-                earlier.unwrap_or_else(|| now.clone()),
-                lookback,
-                HashMap::new(),
-            ),
+            None => {
+                let Some((before, from)) = self.look_back(round, &now) else {
+                    // no log query in this round, so its clock must not run
+                    self.logs_health.last_good = round.now;
+                    return;
+                };
+                (before, from, HashMap::new())
+            }
         };
 
         let from = match self.state {
@@ -189,6 +237,7 @@ impl Monitor {
             logs_covered,
             reported,
         });
+        self.start = None;
     }
 
     fn look_up(
@@ -269,7 +318,8 @@ impl Monitor {
 
     fn latest(&self) -> Option<&Snapshot> {
         let state = self.next.as_ref().or(self.state.as_ref());
-        state.map(|state| &state.snapshot)
+        let first = self.start.as_ref().map(|start| &start.first);
+        state.map(|state| &state.snapshot).or(first)
     }
 
     /// Whether the balances of this network have been read at least once.

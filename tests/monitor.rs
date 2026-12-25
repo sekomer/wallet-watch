@@ -510,6 +510,82 @@ fn without_any_history_the_watch_starts_at_the_head() {
     assert_has(&setup.inbox.one(), &["OUT 1 COIN, balance 3 COIN"]);
 }
 
+/// An endpoint that is too busy to answer for older blocks.
+fn busy_with_history() -> Faults {
+    Faults {
+        history: Some(10),
+        history_error: Some("rate limit exceeded"),
+        ..Faults::default()
+    }
+}
+
+#[test]
+fn a_failed_look_back_is_repeated_from_the_same_block() {
+    let mut setup = Setup::new(&[A]);
+    setup.world.set(A, busy_with_history());
+    setup.world.native(950, 4 * ETHER, 2);
+    setup.world.transfer(960, 1, SPAM, STRANGER, WALLET, 1);
+    for _ in 0..3 {
+        setup.round();
+        setup.world.mine(50);
+    }
+    setup.inbox.none();
+    assert!(setup.monitor.balances().contains("4 COIN"));
+    setup.world.set(A, Faults::default());
+    setup.round();
+    assert_has(
+        &setup.inbox.one(),
+        &["OUT 1 COIN, balance 4 COIN", &hash(1)],
+    );
+}
+
+#[test]
+fn missing_history_is_believed_only_when_every_endpoint_says_so() {
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.set(
+        A,
+        Faults {
+            history: Some(10),
+            ..Faults::default()
+        },
+    );
+    setup.world.set(B, busy_with_history());
+    setup.world.native(950, 4 * ETHER, 2);
+    setup.round();
+    setup.inbox.none();
+    setup.world.mine(5);
+    setup.world.set(B, Faults::default());
+    setup.round();
+    assert_has(&setup.inbox.one(), &["OUT 1 COIN, balance 4 COIN"]);
+}
+
+#[test]
+fn a_look_back_that_keeps_failing_is_given_up_with_one_line() {
+    let mut setup = Setup::new(&[A]);
+    setup.world.set(A, busy_with_history());
+    setup.world.native(950, 4 * ETHER, 2);
+    setup.round();
+    // a move while the look-back is being repeated is not lost
+    setup.world.native(1003, 3 * ETHER, 3);
+    for _ in 0..9 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    setup.inbox.none();
+    for _ in 0..12 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    let messages = setup.inbox.take();
+    assert_eq!(messages.len(), 2, "{messages:#?}");
+    assert_eq!(messages[0].text.lines().count(), 1);
+    assert_has(
+        &messages[0],
+        &["test: ", "10 minutes", "block 1000", "rate limit exceeded"],
+    );
+    assert_has(&messages[1], &["OUT 1 COIN, balance 3 COIN"]);
+}
+
 #[test]
 fn nothing_is_lost_or_repeated_when_telegram_is_down() {
     let mut setup = started(&[A]);

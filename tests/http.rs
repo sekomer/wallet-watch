@@ -150,6 +150,34 @@ fn throttling_fails_the_whole_batch_however_it_is_worded() {
 }
 
 #[test]
+fn only_a_refusal_that_names_the_reason_means_missing_history() {
+    let rpc = |message: &str| Error::Rpc {
+        code: -32000,
+        message: message.to_owned(),
+    };
+    for refusal in [
+        "missing trie node 12ab (path ) state 0x12ab is not available, not found",
+        "historical state 12ab is not available",
+        "requested height 100 has been pruned; earliest available is 200",
+        "height 100 is not available, lowest height is 200",
+        "insufficient changesets to revert to block #100. Available changeset range: 200..=300",
+        "Archive requests require a personal token.",
+    ] {
+        assert!(rpc(refusal).is_missing_history(), "{refusal}");
+    }
+    for other in [
+        rpc("rate limit exceeded"),
+        rpc("header not found"),
+        rpc("service is not available"),
+        Error::Http(429),
+        Error::Transport("timeout: historical state".to_owned()),
+        Error::Malformed("balance"),
+    ] {
+        assert!(!other.is_missing_history(), "{other}");
+    }
+}
+
+#[test]
 fn a_missing_balance_is_never_read_as_zero() {
     for balance in ["null", "\"0x\"", "\"\"", "0", "\"0xzz\""] {
         let body = format!(r#"[{{"id":0,"result":{balance}}},{{"id":1,"result":"0x1"}}]"#);
