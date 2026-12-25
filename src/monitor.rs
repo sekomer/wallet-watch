@@ -1,0 +1,297 @@
+//! One network's watch: reads a round, turns it into messages, and moves on only when those
+//! messages have been accepted.
+
+use std::collections::{HashMap, VecDeque};
+use std::time::{Duration, Instant};
+
+use crate::address::Address;
+use crate::config::Watched;
+use crate::enrich::{self, TokenInfo};
+use crate::log;
+use crate::pool::{Pool, Reading, Round};
+use crate::report::{self, Details};
+use crate::rpc::Transport;
+use crate::telegram::{Message, Notifier, split};
+use crate::watch::{Kind, Movement, Snapshot, Transfer, diff};
+
+/// No round may hold up the other networks for longer than this.
+const ROUND_BUDGET: Duration = Duration::from_secs(45);
+/// How long an alert may wait for its transaction links.
+const ENRICH_BUDGET: Duration = Duration::from_secs(5);
+const OUTAGE: Duration = Duration::from_secs(600);
+/// Blocks asked again in the next round: a node can index logs late, or a small reorg can move them.
+const LOG_OVERLAP: u64 = 10;
+const MAX_CACHED_TOKENS: usize = 256;
+
+/// Everything a network remembers between rounds.
+struct State {
+    snapshot: Snapshot,
+    /// Transfer logs are covered up to this block. Falls behind the snapshot when logs fail.
+    logs_covered: u64,
+    /// Transfers already reported from blocks that are asked again, with their block.
+    reported: HashMap<(String, u64), u64>,
+}
+
+pub struct Monitor {
+    watched: Watched,
+    pool: Pool,
+    state: Option<State>,
+    /// The state to adopt once `outbox` is empty.
+    next: Option<State>,
+    outbox: VecDeque<Message>,
+    tokens: HashMap<Address, TokenInfo>,
+    rpc_health: Health,
+    logs_health: Health,
+}
+
+struct Health {
+    last_good: Instant,
+    warned: bool,
+}
+
+impl Health {
+    /// Returns whether an earlier warning is over.
+    fn good(&mut self, now: Instant) -> bool {
+        self.last_good = now;
+        std::mem::take(&mut self.warned)
+    }
+
+    /// Returns whether it is time for the one warning.
+    fn bad(&mut self, now: Instant) -> bool {
+        let due = !self.warned && now.saturating_duration_since(self.last_good) >= OUTAGE;
+        self.warned |= due;
+        due
+    }
+}
+
+impl Monitor {
+    pub fn new(watched: Watched, now: Instant) -> Self {
+        let network = &watched.network;
+        let pool = Pool::new(&network.name, network.chain_id, &network.rpcs, now);
+        let health = || Health {
+            last_good: now,
+            warned: false,
+        };
+        Self {
+            watched,
+            pool,
+            state: None,
+            next: None,
+            outbox: VecDeque::new(),
+            tokens: HashMap::new(),
+            rpc_health: health(),
+            logs_health: health(),
+        }
+    }
+
+    /// Reads what happened since the last delivered round and queues messages about it. Does
+    /// nothing while messages wait: the next read then starts from the last delivered state.
+    pub fn poll(&mut self, transport: &dyn Transport, now: Instant) {
+        if !self.delivered() {
+            return;
+        }
+        let round = Round {
+            transport,
+            now,
+            deadline: Instant::now() + ROUND_BUDGET,
+        };
+        let known = self.state.as_ref().map(|state| state.snapshot.block);
+        let name = self.watched.network.name.clone();
+        let problem = match self.pool.read_state(round, &self.watched, known) {
+            Ok(Some(reading)) => {
+                if self.rpc_health.good(now) {
+                    self.notice(format!("{name}: watching again"));
+                }
+                self.process(round, reading);
+                return;
+            }
+            Ok(None) => "endpoints answer but have no new block".to_owned(),
+            Err(error) => error,
+        };
+        // without state there is no log query either, so its clock must not run
+        self.logs_health.last_good = now;
+        if self.rpc_health.bad(now) {
+            self.notice(format!(
+                "{name}: not watching, no working endpoint for {} minutes\nlast problem: {problem}",
+                OUTAGE.as_secs() / 60
+            ));
+        }
+    }
+
+    fn process(&mut self, round: Round, reading: Reading) {
+        let Reading { now, earlier } = reading;
+        let name = self.watched.network.name.clone();
+        let lookback = now.block.saturating_sub(self.watched.network.lookback);
+        let (before, logs_covered, mut reported) = match &self.state {
+            Some(state) => (
+                state.snapshot.clone(),
+                state.logs_covered,
+                state.reported.clone(),
+            ),
+            None => (
+                earlier.unwrap_or_else(|| now.clone()),
+                lookback,
+                HashMap::new(),
+            ),
+        };
+
+        let from = match self.state {
+            Some(_) => (logs_covered + 1).saturating_sub(LOG_OVERLAP),
+            None => logs_covered + 1,
+        };
+        let logs = self
+            .pool
+            .read_logs(round, &self.watched.wallets, from, now.block);
+        match &logs.error {
+            None => {
+                if self.logs_health.good(round.now) {
+                    self.notice(format!("{name}: token transfers are readable again"));
+                }
+            }
+            Some(error) => {
+                if self.logs_health.bad(round.now) {
+                    self.notice(format!(
+                        "{name}: token transfers unreadable for {} minutes, coin and TOKENS balances \
+                         are still watched\nlast problem: {error}",
+                        OUTAGE.as_secs() / 60
+                    ));
+                }
+            }
+        }
+        let logs_covered = logs_covered.max(logs.covered);
+        let mut transfers: Vec<Transfer> = Vec::new();
+        for transfer in logs.transfers {
+            let (tx, index) = transfer.id();
+            if reported
+                .insert((tx.to_owned(), index), transfer.block)
+                .is_none()
+            {
+                transfers.push(transfer);
+            }
+        }
+        reported.retain(|_, block| *block + LOG_OVERLAP > logs_covered);
+
+        let movements = diff(&self.watched, &before, &now, &transfers);
+        if !movements.is_empty() {
+            let details = self.look_up(round, &before, &now, &movements);
+            let message = report::movements(&self.watched, &now, &movements, &details);
+            log!(
+                "{name}: {} movements up to block {}",
+                movements.len(),
+                now.block
+            );
+            self.queue(message);
+        }
+
+        self.next = Some(State {
+            snapshot: keep_known_balances(&before, now),
+            logs_covered,
+            reported,
+        });
+    }
+
+    fn look_up(
+        &mut self,
+        round: Round,
+        before: &Snapshot,
+        now: &Snapshot,
+        movements: &[Movement],
+    ) -> Details {
+        let client = self.pool.client(round).with_budget(ENRICH_BUDGET);
+        let mut details = Details::default();
+        for movement in movements {
+            match &movement.kind {
+                Kind::Native {
+                    before: old,
+                    after: new,
+                } => {
+                    let wallet = self.watched.wallets[movement.wallet].address;
+                    let changes =
+                        enrich::find_changes(client, wallet, (before.block, old), (now.block, new));
+                    details.changes.insert(movement.wallet, changes);
+                }
+                Kind::Unknown { transfer, .. } => {
+                    let token = transfer.token;
+                    if !self.tokens.contains_key(&token)
+                        && let Ok(info) = enrich::token_info(client, token)
+                    {
+                        if self.tokens.len() >= MAX_CACHED_TOKENS {
+                            self.tokens.clear();
+                        }
+                        self.tokens.insert(token, info);
+                    }
+                    if let Some(info) = self.tokens.get(&token) {
+                        details.tokens.insert(token, info.clone());
+                    }
+                }
+                Kind::Token { .. } | Kind::TokenBalance { .. } => {}
+            }
+        }
+        details
+    }
+
+    fn notice(&mut self, text: String) {
+        log!("warning: {}", text.replace('\n', ", "));
+        self.queue(Message {
+            text,
+            silent: false,
+        });
+    }
+
+    fn queue(&mut self, message: Message) {
+        let silent = message.silent;
+        let parts = split(&message.text).into_iter();
+        self.outbox
+            .extend(parts.map(|text| Message { text, silent }));
+    }
+
+    /// Sends what is queued. A part leaves the queue once it is accepted, so a retry never
+    /// repeats it.
+    pub fn deliver(&mut self, notifier: &dyn Notifier) -> Result<(), String> {
+        while let Some(message) = self.outbox.front() {
+            notifier.send(message)?;
+            self.outbox.pop_front();
+        }
+        if let Some(next) = self.next.take() {
+            self.state = Some(next);
+        }
+        Ok(())
+    }
+
+    pub fn delivered(&self) -> bool {
+        self.outbox.is_empty() && self.next.is_none()
+    }
+
+    pub fn queued(&self) -> impl Iterator<Item = &Message> {
+        self.outbox.iter()
+    }
+
+    fn latest(&self) -> Option<&Snapshot> {
+        let state = self.next.as_ref().or(self.state.as_ref());
+        state.map(|state| &state.snapshot)
+    }
+
+    /// Whether the balances of this network have been read at least once.
+    pub fn has_state(&self) -> bool {
+        self.latest().is_some()
+    }
+
+    pub fn balances(&self) -> String {
+        report::balances(&self.watched, self.latest())
+    }
+
+    pub fn describe_endpoints(&self) -> String {
+        self.pool.describe()
+    }
+}
+
+/// A token that gave no balance this round keeps its last known one, so the next good read is
+/// compared with that and nothing slips through the gap.
+fn keep_known_balances(before: &Snapshot, mut now: Snapshot) -> Snapshot {
+    for (old, new) in before.accounts.iter().zip(&mut now.accounts) {
+        for (old, new) in old.tokens.iter().zip(&mut new.tokens) {
+            *new = new.or(*old);
+        }
+    }
+    now
+}

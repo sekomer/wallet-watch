@@ -3,7 +3,11 @@
 pub mod address;
 pub mod amount;
 pub mod config;
+pub mod enrich;
+pub mod monitor;
 pub mod networks;
+pub mod pool;
+pub mod report;
 pub mod rpc;
 pub mod telegram;
 pub mod watch;
