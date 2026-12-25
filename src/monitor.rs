@@ -174,7 +174,8 @@ impl Monitor {
         let movements = diff(&self.watched, &before, &now, &transfers);
         if !movements.is_empty() {
             let details = self.look_up(round, &before, &now, &movements);
-            let message = report::movements(&self.watched, &now, &movements, &details);
+            let catching_up = self.state.is_none();
+            let message = report::movements(&self.watched, &now, &movements, &details, catching_up);
             log!(
                 "{name}: {} movements up to block {}",
                 movements.len(),

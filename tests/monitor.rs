@@ -448,6 +448,13 @@ fn moves_during_a_restart_are_reported() {
         &message,
         &["OUT 1 COIN, balance 4 COIN", &hash(1), &hash(2)],
     );
+    assert_has(&message, &["may repeat"]);
+
+    setup.world.native(1002, 3 * ETHER, 3);
+    setup.world.mine(5);
+    setup.round();
+    let message = setup.inbox.one();
+    assert!(!message.text.contains("may repeat"), "{}", message.text);
 }
 
 #[test]
