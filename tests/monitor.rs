@@ -951,6 +951,48 @@ fn a_log_index_that_falls_behind_the_head_loses_nothing() {
 }
 
 #[test]
+fn an_overlap_that_could_not_be_read_is_read_later() {
+    let mut setup = Setup::with_lookback(&[A], 25);
+    setup.round();
+    setup.world.set(
+        A,
+        Faults {
+            index_behind: 12,
+            ..Faults::default()
+        },
+    );
+    setup.world.transfer(1001, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.transfer(1008, 2, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(10);
+    setup.round();
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(1)]);
+    assert!(!message.text.contains(&hash(2)));
+
+    // new blocks are read, the ones before them are not
+    for (mined, first_new) in [(10, 1011), (5, 1021)] {
+        setup.world.set(
+            A,
+            Faults {
+                busy_before: Some(first_new),
+                ..small_log_range()
+            },
+        );
+        setup.world.mine(mined);
+        setup.round();
+        setup.inbox.none();
+    }
+    setup.world.set(A, small_log_range());
+    for _ in 0..3 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(2)]);
+    assert!(!message.text.contains(&hash(1)), "reported before");
+}
+
+#[test]
 fn an_outage_gives_one_warning_and_one_recovery() {
     let mut setup = started(&[A]);
     setup.world.set(

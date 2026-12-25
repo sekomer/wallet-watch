@@ -180,9 +180,9 @@ impl Monitor {
             }
         };
 
-        let overlap = self.watched.network.log_overlap();
+        let lookback = self.watched.network.lookback;
         let from = match self.state {
-            Some(_) => (coverage.scanned + 1).saturating_sub(overlap),
+            Some(_) => coverage.overlap_start(self.watched.network.log_overlap(), lookback),
             None => coverage.scanned + 1,
         };
         let logs = self
@@ -215,7 +215,7 @@ impl Monitor {
             }
         }
         let oldest = logs.coverage.oldest_open();
-        reported.retain(|_, block| *block + overlap >= oldest);
+        reported.retain(|_, block| *block + lookback >= oldest);
 
         let movements = diff(&self.watched, &before, &now, &transfers);
         if !movements.is_empty() {

@@ -74,6 +74,8 @@ pub struct Coverage {
     /// The parts of it that only one endpoint answered while nobody could vouch for it, so that an
     /// empty answer may be a wrong one. Oldest first.
     unproven: Vec<Unproven>,
+    /// Where the overlap of the last round was left unread, if it was.
+    unread_overlap: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -88,7 +90,17 @@ impl Coverage {
         Self {
             scanned: block,
             unproven: Vec::new(),
+            unread_overlap: None,
         }
+    }
+
+    /// Where the overlap of the next round starts: `overlap` blocks back, or earlier to make up for
+    /// one that was not read, but never more than `limit` blocks back.
+    pub fn overlap_start(&self, overlap: u64, limit: u64) -> u64 {
+        let next = self.scanned + 1;
+        let start = next.saturating_sub(overlap);
+        let unread = self.unread_overlap.unwrap_or(start);
+        start.min(unread).max(next.saturating_sub(limit))
     }
 
     /// The oldest block that can be asked for again, apart from the overlap of the rounds.
@@ -351,6 +363,7 @@ impl Pool {
         mut coverage: Coverage,
     ) -> Logs {
         let mut next = coverage.scanned + 1;
+        coverage.unread_overlap = Some(from);
         let mut transfers = Vec::new();
         let mut last_error = Some("no endpoint".to_owned());
         for index in self.log_order(round.now) {
@@ -363,8 +376,9 @@ impl Pool {
             next = new.next;
             let mut overlap = Scan::again(from..new.start);
             if result.is_ok() {
-                // a failure costs nothing but the attempt: the new blocks have been read
+                // a failure is no problem of this round: the next one starts where it happened
                 let _ = endpoint.read_logs(round, wallets, &mut overlap, &mut transfers);
+                coverage.unread_overlap = (overlap.next < new.start).then_some(overlap.next);
             }
             let proven = endpoint.logs_proven_at.is_some();
             coverage.add(new.answered(), index, proven);

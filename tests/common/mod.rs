@@ -40,6 +40,8 @@ pub struct Faults {
     pub max_log_range: Option<u64>,
     /// Times out on log queries over more blocks than this.
     pub slow_log_range: Option<u64>,
+    /// Is too busy for log queries that start before this block.
+    pub busy_before: Option<u64>,
     /// Has no state older than this many blocks.
     pub history: Option<u64>,
     /// What it says then, in place of a refusal that names the reason.
@@ -298,6 +300,9 @@ impl Chain {
         }
         if faults.slow_log_range.is_some_and(|max| to - from >= max) {
             return Err(Error::Transport("timeout".to_owned()));
+        }
+        if faults.busy_before.is_some_and(|block| from < block) {
+            return Err(Error::Http(429));
         }
         if faults.empty_logs {
             return Ok(json!([]));
