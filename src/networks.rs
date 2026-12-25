@@ -35,11 +35,12 @@ pub fn built_in() -> Vec<Network> {
             "https://etherscan.io",
             DEFAULT_LOOKBACK,
             &[
-                "https://rpc.flashbots.net",
-                "https://rpc.mevblocker.io",
                 "https://gateway.tenderly.co/public/mainnet",
                 "https://eth-mainnet.public.blastapi.io",
-                // refuses log queries without a contract address; still good for balances
+                "https://rpc.mevblocker.io",
+                // no eth_call, so it cannot read TOKENS balances; good for the coin and for logs
+                "https://rpc.flashbots.net",
+                // refuses log queries without a contract address; good for balances
                 "https://ethereum-rpc.publicnode.com",
             ],
         ),
