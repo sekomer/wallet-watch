@@ -8,7 +8,7 @@ use crate::address::Address;
 use crate::config::Watched;
 use crate::enrich::{self, TokenInfo};
 use crate::log;
-use crate::pool::{Pool, Round};
+use crate::pool::{Coverage, Pool, Round};
 use crate::report::{self, Details};
 use crate::rpc::Transport;
 use crate::telegram::{Message, Notifier, split};
@@ -24,8 +24,8 @@ const MAX_CACHED_TOKENS: usize = 256;
 /// Everything a network remembers between rounds.
 struct State {
     snapshot: Snapshot,
-    /// Transfer logs are covered up to this block. Falls behind the snapshot when logs fail.
-    logs_covered: u64,
+    /// Falls behind the snapshot when logs fail.
+    coverage: Coverage,
     /// Transfers already reported from blocks that are asked again, with their block.
     reported: HashMap<(String, u64), u64>,
 }
@@ -165,10 +165,10 @@ impl Monitor {
 
     fn process(&mut self, round: Round, now: Snapshot) {
         let name = self.watched.network.name.clone();
-        let (before, logs_covered, mut reported) = match &self.state {
+        let (before, coverage, mut reported) = match &self.state {
             Some(state) => (
                 state.snapshot.clone(),
-                state.logs_covered,
+                state.coverage.clone(),
                 state.reported.clone(),
             ),
             None => {
@@ -177,18 +177,18 @@ impl Monitor {
                     self.logs_health.last_good = round.now;
                     return;
                 };
-                (before, from, HashMap::new())
+                (before, Coverage::starting_after(from), HashMap::new())
             }
         };
 
         let overlap = self.watched.network.log_overlap();
         let from = match self.state {
-            Some(_) => (logs_covered + 1).saturating_sub(overlap),
-            None => logs_covered + 1,
+            Some(_) => (coverage.scanned + 1).saturating_sub(overlap),
+            None => coverage.scanned + 1,
         };
         let logs = self
             .pool
-            .read_logs(round, &self.watched.wallets, from, now.block);
+            .read_logs(round, &self.watched.wallets, (from, now.block), coverage);
         match &logs.error {
             None => {
                 if self.logs_health.good(round.now) {
@@ -205,7 +205,6 @@ impl Monitor {
                 }
             }
         }
-        let logs_covered = logs_covered.max(logs.covered);
         let mut transfers: Vec<Transfer> = Vec::new();
         for transfer in logs.transfers {
             let (tx, index) = transfer.id();
@@ -216,7 +215,8 @@ impl Monitor {
                 transfers.push(transfer);
             }
         }
-        reported.retain(|_, block| *block + overlap > logs_covered);
+        let oldest = logs.coverage.oldest_open();
+        reported.retain(|_, block| *block + overlap >= oldest);
 
         let movements = diff(&self.watched, &before, &now, &transfers);
         if !movements.is_empty() {
@@ -233,7 +233,7 @@ impl Monitor {
 
         self.next = Some(State {
             snapshot: keep_known_balances(&before, now),
-            logs_covered,
+            coverage: logs.coverage,
             reported,
         });
         self.start = None;

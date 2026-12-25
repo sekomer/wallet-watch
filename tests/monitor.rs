@@ -435,6 +435,67 @@ fn a_long_gap_is_caught_up_over_several_rounds() {
     assert_has(&setup.inbox.one(), &[&hash(1)]);
 }
 
+/// A network without any transfer to test an endpoint with, and small log queries.
+fn started_quiet(faults: &Faults) -> Setup {
+    let mut setup = Setup::new(&[A]);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.world.set(A, faults.clone());
+    setup.round();
+    setup.inbox.none();
+    setup
+}
+
+fn small_log_range() -> Faults {
+    Faults {
+        max_log_range: Some(10),
+        ..Faults::default()
+    }
+}
+
+#[test]
+fn new_blocks_are_reached_while_the_logs_are_unproven() {
+    let mut setup = started_quiet(&small_log_range());
+    setup.world.transfer(1700, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(1000);
+    for _ in 0..4 {
+        setup.round();
+        setup.world.mine(1);
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+}
+
+#[test]
+fn unproven_blocks_are_asked_again_after_the_new_ones() {
+    let mut setup = started_quiet(&Faults {
+        empty_logs: true,
+        ..small_log_range()
+    });
+    setup.world.transfer(1010, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(300);
+    for _ in 0..3 {
+        setup.round();
+        setup.world.mine(1);
+    }
+    setup.inbox.none();
+
+    setup.world.set(A, small_log_range());
+    let new = setup.world.chain.borrow().head;
+    setup.world.transfer(new, 2, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(5);
+    setup.world.calls.borrow_mut().clear();
+    setup.round();
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(2)]);
+    assert!(!message.text.contains(&hash(1)), "one round does not do it");
+    let queries = setup.world.count(A, "eth_getLogs") / 2;
+    assert!(queries <= 15, "{queries} queries in one round");
+    for _ in 0..10 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+}
+
 #[test]
 fn a_lone_endpoint_that_is_slow_on_wide_ranges_still_catches_up() {
     let mut setup = started(&[A]);
