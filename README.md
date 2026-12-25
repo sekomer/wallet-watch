@@ -17,7 +17,7 @@ It alerts first and looks for the transaction second, so a slow or limited endpo
 
 One thread, no async runtime, no database, nothing written to disk, and almost no logs.
 
-<!-- footprint -->
+Measured in Docker on arm64, watching one wallet on each of the four built-in networks: about 5-6 MB of memory, close to zero CPU, and a 3.3 MB image.
 
 ## Telegram setup
 
