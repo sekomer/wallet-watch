@@ -4,6 +4,9 @@ pub mod address;
 pub mod amount;
 pub mod config;
 pub mod networks;
+pub mod rpc;
+pub mod telegram;
+pub mod watch;
 
 /// Writes one log line. Unlike `eprintln!` it does not panic when stderr is closed.
 #[macro_export]
