@@ -22,6 +22,8 @@ impl Network {
     /// Blocks whose logs are asked again in the next rounds: about two and a half minutes. The log
     /// index of an endpoint can be behind its head without saying so, and a small reorg can move
     /// logs. An index that is further behind than this loses transfers of unknown tokens.
+    /// So can a shorter delay where an endpoint takes only narrow log queries: new blocks go first,
+    /// and the few queries left for this start at its oldest block.
     pub fn log_overlap(&self) -> u64 {
         self.lookback / 2
     }

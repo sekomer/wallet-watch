@@ -12,6 +12,7 @@ use wallet_watch::address::Address;
 use wallet_watch::amount::{U256, parse_quantity};
 use wallet_watch::config::{Config, Env, Watched};
 use wallet_watch::monitor::Monitor;
+use wallet_watch::networks::DEFAULT_LOOKBACK;
 use wallet_watch::rpc::{Call, Error, Result, TRANSFER_TOPIC, Transport};
 use wallet_watch::telegram::{Message, Notifier};
 
@@ -403,11 +404,17 @@ pub struct Setup {
 
 impl Setup {
     pub fn new(urls: &[&str]) -> Self {
+        Self::with_lookback(urls, DEFAULT_LOOKBACK)
+    }
+
+    pub fn with_lookback(urls: &[&str], lookback: u64) -> Self {
         let now = Instant::now();
+        let mut watched = watched(urls);
+        watched.network.lookback = lookback;
         Self {
             world: World::new(),
             inbox: Inbox::default(),
-            monitor: Monitor::new(watched(urls), now),
+            monitor: Monitor::new(watched, now),
             now,
         }
     }

@@ -567,6 +567,23 @@ fn unproven_blocks_are_asked_again_after_the_new_ones() {
 }
 
 #[test]
+fn new_blocks_are_reached_when_the_overlap_takes_more_queries_than_a_round_has() {
+    let mut setup = Setup::with_lookback(&[A], 650);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.world.set(A, small_log_range());
+    for _ in 0..20 {
+        setup.round();
+        setup.world.mine(130);
+    }
+    setup.inbox.none();
+    let new = setup.world.chain.borrow().head;
+    setup.world.transfer(new, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(5);
+    setup.round();
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+}
+
+#[test]
 fn a_lone_endpoint_that_is_slow_on_wide_ranges_still_catches_up() {
     let mut setup = started(&[A]);
     setup.world.set(
@@ -981,6 +998,21 @@ fn a_round_stays_small() {
     setup.round();
     let calls = setup.world.calls.borrow().len();
     assert!(calls <= 8, "{calls} calls in a quiet round");
+}
+
+#[test]
+fn rounds_stay_small_on_an_endpoint_with_a_narrow_log_range() {
+    // the overlap of a network with 12 second blocks
+    let mut setup = Setup::with_lookback(&[A], 25);
+    setup.world.set(A, small_log_range());
+    setup.round();
+    setup.world.calls.borrow_mut().clear();
+    for _ in 0..60 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    let queries = setup.world.count(A, "eth_getLogs") / 2;
+    assert!(queries <= 4 * 60, "{queries} queries in 60 rounds");
 }
 
 #[test]

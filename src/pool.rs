@@ -17,7 +17,8 @@ const HEAD_MARGIN: u64 = 3;
 const MAX_LOG_RANGE: u64 = 1000;
 /// Limits one round after a long outage; the next round continues.
 const MAX_LOG_QUERIES: u32 = 40;
-/// How many log queries of a round may go to blocks that were answered before.
+/// How many log queries a round may spend on the overlap with earlier rounds, and again on
+/// unproven blocks.
 const MAX_RECHECK_QUERIES: u32 = 5;
 /// How many of the newest blocks stay in line to be asked again while nothing proves an endpoint.
 const UNPROVEN_BLOCKS: u64 = 1000;
@@ -41,6 +42,8 @@ struct Endpoint {
     logs_retry_at: Instant,
     logs_failing: bool,
     log_range: u64,
+    /// The same for blocks that were answered before. They must not narrow the queries for new ones.
+    recheck_range: u64,
     /// When this endpoint last showed that it returns transfers that exist.
     logs_proven_at: Option<Instant>,
 }
@@ -117,6 +120,61 @@ impl Coverage {
     }
 }
 
+/// Consecutive blocks to read logs of, and how far that got.
+struct Scan {
+    /// The first block that was answered.
+    start: u64,
+    next: u64,
+    to: u64,
+    /// The first query may reach back to here if that takes no further query.
+    reach: u64,
+    queries: u32,
+    /// The blocks were answered before.
+    again: bool,
+    /// A query failed.
+    failed: bool,
+}
+
+impl Scan {
+    fn new_blocks(next: u64, to: u64, reach: u64) -> Self {
+        Self {
+            start: next,
+            next,
+            to,
+            reach,
+            queries: MAX_LOG_QUERIES,
+            again: false,
+            failed: false,
+        }
+    }
+
+    fn again(blocks: Range<u64>) -> Self {
+        Self {
+            start: blocks.start,
+            next: blocks.start,
+            to: blocks.end.saturating_sub(1),
+            reach: blocks.start,
+            queries: MAX_RECHECK_QUERIES,
+            again: true,
+            failed: false,
+        }
+    }
+
+    fn answered(&self) -> Range<u64> {
+        self.start..self.next
+    }
+
+    /// The first block of a query over `width` blocks.
+    fn query_start(&self, width: u64) -> u64 {
+        if self.next > self.start {
+            return self.next;
+        }
+        let left = self.to - self.next + 1;
+        let room = left.next_multiple_of(width) - left;
+        self.next.saturating_sub(room).max(self.reach)
+    }
+}
+
 /// The limits of one round.
 #[derive(Clone, Copy)]
 pub struct Round<'a> {
@@ -145,6 +203,7 @@ impl Pool {
             logs_retry_at: now,
             logs_failing: false,
             log_range: MAX_LOG_RANGE,
+            recheck_range: MAX_LOG_RANGE,
             logs_proven_at: None,
         });
         Self {
@@ -266,8 +325,9 @@ impl Pool {
         Ok(head)
     }
 
-    /// Reads the transfers of the wallets in an inclusive block range, across endpoints if needed.
-    /// Then, with a few more queries, older blocks whose answers are still unproven.
+    /// Reads the transfers of the wallets in an inclusive block range, across endpoints if needed:
+    /// the blocks nobody has answered for come first, then a few queries go to the ones before
+    /// them, and to older ones whose answers are still unproven.
     pub fn read_logs(
         &mut self,
         round: Round,
@@ -275,20 +335,25 @@ impl Pool {
         (from, to): (u64, u64),
         mut coverage: Coverage,
     ) -> Logs {
-        let mut next = from;
+        let mut next = coverage.scanned + 1;
         let mut transfers = Vec::new();
         let mut last_error = Some("no endpoint".to_owned());
         for index in self.log_order(round.now) {
-            let start = next;
+            let mut new = Scan::new_blocks(next, to, from);
             let result = self.verify(index, round);
             let endpoint = &mut self.endpoints[index];
             let result = result
                 .and_then(|()| endpoint.prove_logs(round, to))
-                .and_then(|()| {
-                    let blocks = (&mut next, to);
-                    endpoint.read_logs(round, wallets, blocks, MAX_LOG_QUERIES, &mut transfers)
-                });
-            coverage.add(start..next, endpoint.logs_proven_at.is_some());
+                .and_then(|()| endpoint.read_logs(round, wallets, &mut new, &mut transfers));
+            next = new.next;
+            let mut overlap = Scan::again(from..new.start);
+            if result.is_ok() {
+                // a failure costs nothing but the attempt: the new blocks have been read
+                let _ = endpoint.read_logs(round, wallets, &mut overlap, &mut transfers);
+            }
+            let proven = endpoint.logs_proven_at.is_some();
+            coverage.add(new.answered(), proven);
+            coverage.add(overlap.answered(), proven);
             if let Err(error) = result {
                 last_error = Some(self.logs_failed(index, round.now, &error));
                 continue;
@@ -299,6 +364,11 @@ impl Pool {
                 self.recheck(index, round, wallets, from, &mut coverage, &mut transfers);
             } else {
                 self.cross_check(index, round, wallets, &mut coverage, &mut transfers);
+            }
+            // only now, so that the older blocks were read with a width that is known to work
+            if !new.failed {
+                let range = &mut self.endpoints[index].log_range;
+                *range = wider(*range);
             }
             break;
         }
@@ -341,20 +411,13 @@ impl Pool {
             ..round
         };
         let known = transfers.len();
-        let mut next = open.start;
+        let mut scan = Scan::again(open);
         for index in self.log_order(round.now) {
             if index == suspect {
                 continue;
             }
             let result = self.verify(index, round).and_then(|()| {
-                let blocks = (&mut next, open.end - 1);
-                self.endpoints[index].read_logs(
-                    round,
-                    wallets,
-                    blocks,
-                    MAX_RECHECK_QUERIES,
-                    transfers,
-                )
+                self.endpoints[index].read_logs(round, wallets, &mut scan, transfers)
             });
             match result {
                 Ok(()) => {
@@ -366,7 +429,7 @@ impl Pool {
                 }
             }
         }
-        coverage.add(open.start..next, true);
+        coverage.add(scan.answered(), true);
         if transfers.len() > known {
             self.logs_failed(suspect, round.now, &MISSING_TRANSFER);
         }
@@ -397,12 +460,11 @@ impl Pool {
             } else {
                 open.start
             };
-            let mut next = start;
-            let blocks = (&mut next, open.end - 1);
-            let _ = endpoint.read_logs(round, wallets, blocks, MAX_RECHECK_QUERIES, transfers);
-            self.recheck = next;
+            let mut scan = Scan::again(start..open.end);
+            let _ = endpoint.read_logs(round, wallets, &mut scan, transfers);
+            self.recheck = scan.next;
             if endpoint.logs_proven_at.is_some() {
-                coverage.add(start..next, true);
+                coverage.add(scan.answered(), true);
             }
         }
         // On a quiet network there may never be a proof, so the oldest blocks are let go in time.
@@ -461,47 +523,56 @@ impl Endpoint {
         Ok(())
     }
 
-    /// Appends what it finds and moves `next` past every block that has been answered.
+    /// Appends what it finds and moves `scan` past every block that has been answered.
     fn read_logs(
         &mut self,
         round: Round,
         wallets: &[Wallet],
-        (next, to): (&mut u64, u64),
-        max_queries: u32,
+        scan: &mut Scan,
         transfers: &mut Vec<Transfer>,
     ) -> Result<()> {
         let client = round.client(&self.url);
-        let mut failed = false;
-        for _ in 0..max_queries {
-            if *next > to {
-                break;
-            }
-            let end = to.min(*next + self.log_range - 1);
-            let blocks = end - *next + 1;
-            match client.transfers(wallets, *next, end) {
+        let range = if scan.again {
+            // what was too wide for the new blocks needs no second refusal
+            self.recheck_range = self.recheck_range.min(self.log_range);
+            &mut self.recheck_range
+        } else {
+            &mut self.log_range
+        };
+        while scan.next <= scan.to && scan.queries > 0 {
+            scan.queries -= 1;
+            let start = scan.query_start(*range);
+            let end = scan.to.min(start + *range - 1);
+            let blocks = end - start + 1;
+            match client.transfers(wallets, start, end) {
                 Ok(found) => {
                     if !found.is_empty() {
                         self.logs_proven_at.get_or_insert(round.now);
                     }
                     transfers.extend(found);
-                    *next = end + 1;
+                    scan.start = scan.start.min(start);
+                    scan.next = end + 1;
                 }
                 Err(error) => {
                     // Every provider words its range limit differently, and some just time out.
                     // So any failure makes the next query smaller; a refusal is retried at once.
-                    self.log_range = (blocks / 2).max(1);
-                    failed = true;
+                    *range = (blocks / 2).max(1);
+                    scan.failed = true;
                     if blocks == 1 || !matches!(error, Error::Rpc { .. }) {
                         return Err(error);
                     }
                 }
             }
         }
-        if !failed {
-            self.log_range = (self.log_range * 2).min(MAX_LOG_RANGE);
+        if scan.again && !scan.failed {
+            *range = wider(*range);
         }
         Ok(())
     }
+}
+
+fn wider(range: u64) -> u64 {
+    (range * 2).min(MAX_LOG_RANGE)
 }
 
 fn read_snapshot(client: Client, watched: &Watched, block: u64) -> Result<Snapshot> {
