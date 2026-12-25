@@ -456,6 +456,41 @@ fn empty_answers_wait_for_a_second_endpoint_that_is_down() {
 }
 
 #[test]
+fn an_endpoint_never_confirms_its_own_empty_answers() {
+    let hides_logs = Faults {
+        empty_logs: true,
+        ..Faults::default()
+    };
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.set(A, hides_logs.clone());
+    setup.world.chain.borrow_mut().busy = false;
+    setup.round();
+    setup.world.transfer(1002, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(80);
+    setup.round();
+
+    // B takes over, too late to see the transfer in its overlap
+    let down = Faults {
+        down: true,
+        ..Faults::default()
+    };
+    setup.world.set(A, down);
+    setup.world.mine(5);
+    setup.round();
+    setup.world.set(A, hides_logs);
+    setup.inbox.none();
+    for _ in 0..10 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+    assert_eq!(
+        setup.monitor.describe_endpoints(),
+        "state: b.example, logs: b.example"
+    );
+}
+
+#[test]
 fn the_second_endpoint_is_asked_only_now_and_then() {
     let mut setup = Setup::new(&[A, B]);
     setup.world.chain.borrow_mut().busy = false;

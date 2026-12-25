@@ -71,52 +71,67 @@ pub struct Logs {
 pub struct Coverage {
     /// Every block up to this one has been answered.
     pub scanned: u64,
-    /// The part of it that was answered by endpoints nobody could vouch for, so that an empty
-    /// answer may be a wrong one.
-    unproven: Range<u64>,
+    /// The parts of it that only one endpoint answered while nobody could vouch for it, so that an
+    /// empty answer may be a wrong one. Oldest first.
+    unproven: Vec<Unproven>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Unproven {
+    blocks: Range<u64>,
+    /// The endpoint that answered. It cannot confirm itself.
+    by: usize,
 }
 
 impl Coverage {
     pub fn starting_after(block: u64) -> Self {
         Self {
             scanned: block,
-            unproven: 0..0,
+            unproven: Vec::new(),
         }
     }
 
     /// The oldest block that can be asked for again, apart from the overlap of the rounds.
     pub fn oldest_open(&self) -> u64 {
-        if self.unproven.is_empty() {
-            self.scanned + 1
-        } else {
-            self.unproven.start
-        }
+        let oldest = self.unproven.first();
+        oldest.map_or(self.scanned + 1, |open| open.blocks.start)
     }
 
-    fn add(&mut self, answered: Range<u64>, proven: bool) {
+    /// Takes in an answer. It settles the blocks if the endpoint is proven, or if another one
+    /// answered for them before.
+    fn add(&mut self, answered: Range<u64>, by: usize, proven: bool) {
         if answered.is_empty() {
             return;
         }
-        let open = &mut self.unproven;
-        if proven {
-            if answered.contains(&open.start) {
-                open.start = answered.end;
-            }
-            if answered.end >= open.end {
-                open.end = open.end.min(answered.start);
-            }
-        } else {
-            // a block that was answered before keeps its standing
-            let new = answered.start.max(self.scanned + 1)..answered.end;
-            if !new.is_empty() {
-                *open = if open.is_empty() {
-                    new
-                } else {
-                    open.start..new.end
-                };
+        self.settle(&answered, |open| proven || open.by != by);
+        let new = answered.start.max(self.scanned + 1)..answered.end;
+        if !proven && !new.is_empty() {
+            match self.unproven.last_mut() {
+                Some(last) if last.by == by && last.blocks.end == new.start => {
+                    last.blocks.end = new.end;
+                }
+                _ => self.unproven.push(Unproven { blocks: new, by }),
             }
         }
         self.scanned = self.scanned.max(answered.end - 1);
+    }
+
+    /// Cuts `blocks` out of the unproven parts that `applies` picks.
+    fn settle(&mut self, blocks: &Range<u64>, applies: impl Fn(&Unproven) -> bool) {
+        let mut left = Vec::new();
+        for open in self.unproven.drain(..) {
+            if !applies(&open) {
+                left.push(open);
+                continue;
+            }
+            let Range { start, end } = open.blocks;
+            for blocks in [start..end.min(blocks.start), start.max(blocks.end)..end] {
+                if !blocks.is_empty() {
+                    left.push(Unproven { blocks, ..open });
+                }
+            }
+        }
+        self.unproven = left;
     }
 }
 
@@ -352,8 +367,8 @@ impl Pool {
                 let _ = endpoint.read_logs(round, wallets, &mut overlap, &mut transfers);
             }
             let proven = endpoint.logs_proven_at.is_some();
-            coverage.add(new.answered(), proven);
-            coverage.add(overlap.answered(), proven);
+            coverage.add(new.answered(), index, proven);
+            coverage.add(overlap.answered(), index, proven);
             if let Err(error) = result {
                 last_error = Some(self.logs_failed(index, round.now, &error));
                 continue;
@@ -391,31 +406,35 @@ impl Pool {
         error
     }
 
-    /// Asks another endpoint for the unproven blocks, a few minutes of them at a time. They are
-    /// settled when it agrees that there is nothing, or shows what `suspect` left out. While no
-    /// other endpoint answers, they stay open. Two endpoints that both hide their logs are believed.
+    /// Asks for unproven blocks at an endpoint other than the one that answered for them, once
+    /// the oldest are a few minutes old. They are settled when it agrees that there is nothing, or
+    /// shows what the first one left out. While no other endpoint answers, they stay open. Two
+    /// endpoints that both hide their logs are believed.
+    ///
+    /// `reader` has just read the new blocks, so a failure here is not held against it.
     fn cross_check(
         &mut self,
-        suspect: usize,
+        reader: usize,
         round: Round,
         wallets: &[Wallet],
         coverage: &mut Coverage,
         transfers: &mut Vec<Transfer>,
     ) {
-        let open = coverage.unproven.clone();
-        if open.end.saturating_sub(open.start) < self.cross_check_after {
+        if coverage.scanned + 1 - coverage.oldest_open() < self.cross_check_after {
             return;
         }
+        let ready = self.log_order(round.now);
+        let checkable = |open: &&Unproven| ready.iter().any(|index| *index != open.by);
+        let Some(open) = coverage.unproven.iter().find(checkable).cloned() else {
+            return;
+        };
         let round = Round {
             deadline: round.deadline.min(Instant::now() + CROSS_CHECK_BUDGET),
             ..round
         };
         let known = transfers.len();
-        let mut scan = Scan::again(open);
-        for index in self.log_order(round.now) {
-            if index == suspect {
-                continue;
-            }
+        let mut scan = Scan::again(open.blocks);
+        for index in ready.into_iter().filter(|index| *index != open.by) {
             let result = self.verify(index, round).and_then(|()| {
                 self.endpoints[index].read_logs(round, wallets, &mut scan, transfers)
             });
@@ -424,14 +443,15 @@ impl Pool {
                     self.endpoints[index].logs_failing = false;
                     break;
                 }
+                Err(_) if index == reader => {}
                 Err(error) => {
                     self.logs_failed(index, round.now, &error);
                 }
             }
         }
-        coverage.add(scan.answered(), true);
+        coverage.settle(&scan.answered(), |_| true);
         if transfers.len() > known {
-            self.logs_failed(suspect, round.now, &MISSING_TRANSFER);
+            self.logs_failed(open.by, round.now, &MISSING_TRANSFER);
         }
     }
 
@@ -449,7 +469,8 @@ impl Pool {
         transfers: &mut Vec<Transfer>,
     ) {
         let endpoint = &mut self.endpoints[index];
-        let mut open = coverage.unproven.clone();
+        let newest = coverage.unproven.last().map_or(0, |open| open.blocks.end);
+        let mut open = coverage.oldest_open()..newest;
         let proven = endpoint.logs_proven_at.is_some();
         if !proven {
             open.end = open.end.min(from);
@@ -463,9 +484,7 @@ impl Pool {
             let mut scan = Scan::again(start..open.end);
             let _ = endpoint.read_logs(round, wallets, &mut scan, transfers);
             self.recheck = scan.next;
-            if endpoint.logs_proven_at.is_some() {
-                coverage.add(scan.answered(), true);
-            }
+            coverage.add(scan.answered(), index, endpoint.logs_proven_at.is_some());
         }
         // On a quiet network there may never be a proof, so the oldest blocks are let go in time.
         // This is the limit of a network with a single endpoint: if that one hides its logs and no
@@ -473,7 +492,7 @@ impl Pool {
         // missed. Coins and TOKENS are not affected, since their balances are watched.
         if endpoint.logs_proven_at.is_none() {
             let oldest = (coverage.scanned + 1).saturating_sub(UNPROVEN_BLOCKS);
-            coverage.unproven.start = coverage.unproven.start.max(oldest);
+            coverage.settle(&(0..oldest), |_| true);
         }
     }
 
@@ -602,24 +621,45 @@ fn prove_logs(client: Client, newest: u64) -> Result<bool> {
 mod tests {
     use super::*;
 
+    /// The unproven blocks as (first, end, endpoint).
+    fn open(coverage: &Coverage) -> Vec<(u64, u64, usize)> {
+        let open = coverage.unproven.iter();
+        open.map(|open| (open.blocks.start, open.blocks.end, open.by))
+            .collect()
+    }
+
     #[test]
     fn coverage_keeps_what_is_unproven_until_it_is_proven() {
         let mut coverage = Coverage::starting_after(100);
-        coverage.add(90..111, true);
+        coverage.add(90..111, 0, true);
         assert_eq!((coverage.scanned, coverage.oldest_open()), (110, 111));
 
-        coverage.add(101..121, false);
-        assert_eq!(coverage.unproven, 111..121, "proven blocks stay proven");
-        coverage.add(111..131, false);
-        assert_eq!(coverage.unproven, 111..131);
+        coverage.add(101..121, 0, false);
+        assert_eq!(
+            open(&coverage),
+            [(111, 121, 0)],
+            "proven blocks stay proven"
+        );
+        coverage.add(111..131, 0, false);
+        assert_eq!(open(&coverage), [(111, 131, 0)]);
 
-        coverage.add(121..121, true);
-        assert_eq!(coverage.unproven, 111..131, "no answer proves nothing");
-        coverage.add(121..141, true);
-        assert_eq!(coverage.unproven, 111..121);
-        coverage.add(111..116, true);
-        assert_eq!((coverage.scanned, coverage.oldest_open()), (140, 116));
-        coverage.add(116..121, true);
-        assert_eq!(coverage.oldest_open(), 141);
+        coverage.add(121..121, 0, true);
+        assert_eq!(open(&coverage), [(111, 131, 0)], "no answer proves nothing");
+        coverage.add(121..141, 0, true);
+        assert_eq!(open(&coverage), [(111, 121, 0)]);
+        coverage.add(113..116, 0, true);
+        assert_eq!(open(&coverage), [(111, 113, 0), (116, 121, 0)]);
+        coverage.add(111..121, 0, true);
+        assert_eq!((coverage.scanned, coverage.oldest_open()), (140, 141));
+    }
+
+    #[test]
+    fn coverage_is_settled_by_a_second_endpoint_but_not_by_the_same_one() {
+        let mut coverage = Coverage::starting_after(100);
+        coverage.add(101..121, 0, false);
+        coverage.add(111..131, 1, false);
+        assert_eq!(open(&coverage), [(101, 111, 0), (121, 131, 1)]);
+        coverage.add(101..131, 0, false);
+        assert_eq!(open(&coverage), [(101, 111, 0)]);
     }
 }
