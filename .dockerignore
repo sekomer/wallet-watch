@@ -1,0 +1,5 @@
+# the image build only needs the manifest, the lockfile and src/
+*
+!Cargo.toml
+!Cargo.lock
+!src
