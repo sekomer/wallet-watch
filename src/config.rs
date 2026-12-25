@@ -1,6 +1,7 @@
 //! Settings from environment variables.
 //!
-//! Error texts never contain the Telegram token or an RPC URL, which may hold an API key.
+//! Error texts never quote a value: an RPC URL may hold an API key, and the Telegram token may have
+//! been pasted into the wrong setting. They name the setting and the position of the entry.
 
 use std::time::Duration;
 
@@ -100,31 +101,29 @@ impl Config {
             })
             .collect();
 
-        for entry in entries(env.require("WATCH")?) {
-            let (network, address, label) = parse_entry("WATCH", entry, &mut watched)?;
+        for (place, entry) in places("WATCH", env.require("WATCH")?) {
+            let (network, address, label) = parse_entry(&place, entry, &mut watched)?;
             if network
                 .wallets
                 .iter()
                 .any(|wallet| wallet.address == address)
             {
-                return Err(format!("WATCH lists \"{entry}\" twice"));
+                return Err(format!("{place} lists an address twice"));
             }
             let label = label.map_or_else(|| address.short(), str::to_owned);
             network.wallets.push(Wallet { address, label });
         }
 
-        for entry in entries(env.get("TOKENS").unwrap_or_default()) {
-            let (network, address, details) = parse_entry("TOKENS", entry, &mut watched)?;
+        for (place, entry) in places("TOKENS", env.get("TOKENS").unwrap_or_default()) {
+            let (network, address, details) = parse_entry(&place, entry, &mut watched)?;
             if network.tokens.iter().any(|token| token.address == address) {
-                return Err(format!("TOKENS lists \"{entry}\" twice"));
+                return Err(format!("{place} lists a contract twice"));
             }
             let (symbol, decimals) = details
                 .and_then(|details| details.rsplit_once(':'))
                 .and_then(|(symbol, decimals)| Some((symbol.trim(), decimals.trim().parse().ok()?)))
                 .filter(|(symbol, _)| !symbol.is_empty())
-                .ok_or_else(|| {
-                    format!("TOKENS entry \"{entry}\" must end with =SYMBOL:decimals")
-                })?;
+                .ok_or_else(|| format!("{place} must end with =SYMBOL:decimals"))?;
             network.tokens.push(Token {
                 address,
                 symbol: symbol.to_owned(),
@@ -213,9 +212,16 @@ fn entries(list: &str) -> impl Iterator<Item = &str> {
         .filter(|entry| !entry.is_empty())
 }
 
+/// The entries of a setting, each with the words that point to it in an error.
+fn places<'a>(setting: &str, list: &'a str) -> impl Iterator<Item = (String, &'a str)> {
+    entries(list)
+        .enumerate()
+        .map(move |(index, entry)| (format!("{setting} entry {}", index + 1), entry))
+}
+
 /// Splits `network:0xaddress[=rest]` and finds its network.
 fn parse_entry<'a, 'w>(
-    setting: &str,
+    place: &str,
     entry: &'a str,
     watched: &'w mut [Watched],
 ) -> Result<(&'w mut Watched, Address, Option<&'a str>), String> {
@@ -225,19 +231,14 @@ fn parse_entry<'a, 'w>(
     };
     let (name, address) = target
         .split_once(':')
-        .ok_or_else(|| format!("{setting} entry \"{entry}\" must start with network:0xaddress"))?;
+        .ok_or_else(|| format!("{place} must start with network:0xaddress"))?;
     let name = name.trim();
     let network = watched
         .iter_mut()
         .find(|watched| watched.network.name.eq_ignore_ascii_case(name))
-        .ok_or_else(|| {
-            format!(
-                "{setting} entry \"{entry}\" names an unknown network; add it with NETWORK_<NAME>"
-            )
-        })?;
-    let address = Address::parse(address.trim()).ok_or_else(|| {
-        format!("{setting} entry \"{entry}\" has a bad address, expected 0x and 40 hex digits")
-    })?;
+        .ok_or_else(|| format!("{place} names an unknown network; add it with NETWORK_<NAME>"))?;
+    let address = Address::parse(address.trim())
+        .ok_or_else(|| format!("{place} has a bad address, expected 0x and 40 hex digits"))?;
     Ok((network, address, rest))
 }
 
@@ -347,6 +348,32 @@ mod tests {
             let tokens = format!("ethereum:{USDT}{bad}");
             assert!(error(&[("WATCH", &good), ("TOKENS", &tokens)]).contains("SYMBOL:decimals"));
         }
+    }
+
+    #[test]
+    fn a_bot_token_pasted_into_the_wrong_setting_is_not_echoed() {
+        let good = format!("ethereum:{ONE}");
+        let secret = "1:not-a-real-token";
+        for bad in [
+            secret.to_owned(),
+            format!("ethereum:{secret}"),
+            format!("{good}={secret},{good}={secret}"),
+        ] {
+            let error = error(&[("WATCH", &bad)]);
+            assert!(error.starts_with("WATCH entry "), "{error}");
+            assert!(!error.contains("not-a-real-token"), "{error}");
+        }
+        for bad in [
+            secret.to_owned(),
+            format!("ethereum:{secret}"),
+            format!("ethereum:{USDT}={secret}"),
+            format!("ethereum:{USDT}={secret}:6,ethereum:{USDT}={secret}:6"),
+        ] {
+            let error = error(&[("WATCH", &good), ("TOKENS", &bad)]);
+            assert!(error.starts_with("TOKENS entry "), "{error}");
+            assert!(!error.contains("not-a-real-token"), "{error}");
+        }
+        assert!(error(&[("WATCH", &format!("{good},{secret}"))]).starts_with("WATCH entry 2 "));
     }
 
     #[test]
