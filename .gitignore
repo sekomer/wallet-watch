@@ -1,0 +1,25 @@
+# build output
+/target/
+
+# local secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+
+# editors and OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*~
+
+# coverage and profiling
+*.profraw
+*.profdata
+lcov.info
+/coverage/
+perf.data*
+flamegraph.svg
