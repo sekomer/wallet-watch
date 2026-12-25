@@ -1,0 +1,22 @@
+[package]
+name = "wallet-watch"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+description = "A tiny service that sends a Telegram message when a watched EVM wallet moves"
+license = "MIT"
+repository = "https://github.com/sekomer/wallet-watch"
+publish = false
+
+[dependencies]
+ruint = { version = "1.21", default-features = false, features = ["alloc"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
