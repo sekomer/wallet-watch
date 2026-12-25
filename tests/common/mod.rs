@@ -12,6 +12,7 @@ use wallet_watch::address::Address;
 use wallet_watch::amount::{U256, parse_quantity};
 use wallet_watch::config::{Config, Env, Watched};
 use wallet_watch::monitor::Monitor;
+use wallet_watch::networks::DEFAULT_LOOKBACK;
 use wallet_watch::rpc::{Call, Error, Result, TRANSFER_TOPIC, Transport};
 use wallet_watch::telegram::{Message, Notifier};
 
@@ -39,6 +40,8 @@ pub struct Faults {
     pub max_log_range: Option<u64>,
     /// Times out on log queries over more blocks than this.
     pub slow_log_range: Option<u64>,
+    /// Is too busy for log queries that start before this block.
+    pub busy_before: Option<u64>,
     /// Has no state older than this many blocks.
     pub history: Option<u64>,
     /// What it says then, in place of a refusal that names the reason.
@@ -298,6 +301,9 @@ impl Chain {
         if faults.slow_log_range.is_some_and(|max| to - from >= max) {
             return Err(Error::Transport("timeout".to_owned()));
         }
+        if faults.busy_before.is_some_and(|block| from < block) {
+            return Err(Error::Http(429));
+        }
         if faults.empty_logs {
             return Ok(json!([]));
         }
@@ -403,11 +409,17 @@ pub struct Setup {
 
 impl Setup {
     pub fn new(urls: &[&str]) -> Self {
+        Self::with_lookback(urls, DEFAULT_LOOKBACK)
+    }
+
+    pub fn with_lookback(urls: &[&str], lookback: u64) -> Self {
         let now = Instant::now();
+        let mut watched = watched(urls);
+        watched.network.lookback = lookback;
         Self {
             world: World::new(),
             inbox: Inbox::default(),
-            monitor: Monitor::new(watched(urls), now),
+            monitor: Monitor::new(watched, now),
             now,
         }
     }

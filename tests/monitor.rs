@@ -456,6 +456,41 @@ fn empty_answers_wait_for_a_second_endpoint_that_is_down() {
 }
 
 #[test]
+fn an_endpoint_never_confirms_its_own_empty_answers() {
+    let hides_logs = Faults {
+        empty_logs: true,
+        ..Faults::default()
+    };
+    let mut setup = Setup::new(&[A, B]);
+    setup.world.set(A, hides_logs.clone());
+    setup.world.chain.borrow_mut().busy = false;
+    setup.round();
+    setup.world.transfer(1002, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(80);
+    setup.round();
+
+    // B takes over, too late to see the transfer in its overlap
+    let down = Faults {
+        down: true,
+        ..Faults::default()
+    };
+    setup.world.set(A, down);
+    setup.world.mine(5);
+    setup.round();
+    setup.world.set(A, hides_logs);
+    setup.inbox.none();
+    for _ in 0..10 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+    assert_eq!(
+        setup.monitor.describe_endpoints(),
+        "state: b.example, logs: b.example"
+    );
+}
+
+#[test]
 fn the_second_endpoint_is_asked_only_now_and_then() {
     let mut setup = Setup::new(&[A, B]);
     setup.world.chain.borrow_mut().busy = false;
@@ -563,6 +598,23 @@ fn unproven_blocks_are_asked_again_after_the_new_ones() {
         setup.world.mine(5);
         setup.round();
     }
+    assert_has(&setup.inbox.one(), &[&hash(1)]);
+}
+
+#[test]
+fn new_blocks_are_reached_when_the_overlap_takes_more_queries_than_a_round_has() {
+    let mut setup = Setup::with_lookback(&[A], 650);
+    setup.world.chain.borrow_mut().busy = false;
+    setup.world.set(A, small_log_range());
+    for _ in 0..20 {
+        setup.round();
+        setup.world.mine(130);
+    }
+    setup.inbox.none();
+    let new = setup.world.chain.borrow().head;
+    setup.world.transfer(new, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(5);
+    setup.round();
     assert_has(&setup.inbox.one(), &[&hash(1)]);
 }
 
@@ -899,6 +951,48 @@ fn a_log_index_that_falls_behind_the_head_loses_nothing() {
 }
 
 #[test]
+fn an_overlap_that_could_not_be_read_is_read_later() {
+    let mut setup = Setup::with_lookback(&[A], 25);
+    setup.round();
+    setup.world.set(
+        A,
+        Faults {
+            index_behind: 12,
+            ..Faults::default()
+        },
+    );
+    setup.world.transfer(1001, 1, SPAM, STRANGER, WALLET, 1);
+    setup.world.transfer(1008, 2, SPAM, STRANGER, WALLET, 1);
+    setup.world.mine(10);
+    setup.round();
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(1)]);
+    assert!(!message.text.contains(&hash(2)));
+
+    // new blocks are read, the ones before them are not
+    for (mined, first_new) in [(10, 1011), (5, 1021)] {
+        setup.world.set(
+            A,
+            Faults {
+                busy_before: Some(first_new),
+                ..small_log_range()
+            },
+        );
+        setup.world.mine(mined);
+        setup.round();
+        setup.inbox.none();
+    }
+    setup.world.set(A, small_log_range());
+    for _ in 0..3 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    let message = setup.inbox.one();
+    assert_has(&message, &[&hash(2)]);
+    assert!(!message.text.contains(&hash(1)), "reported before");
+}
+
+#[test]
 fn an_outage_gives_one_warning_and_one_recovery() {
     let mut setup = started(&[A]);
     setup.world.set(
@@ -981,6 +1075,21 @@ fn a_round_stays_small() {
     setup.round();
     let calls = setup.world.calls.borrow().len();
     assert!(calls <= 8, "{calls} calls in a quiet round");
+}
+
+#[test]
+fn rounds_stay_small_on_an_endpoint_with_a_narrow_log_range() {
+    // the overlap of a network with 12 second blocks
+    let mut setup = Setup::with_lookback(&[A], 25);
+    setup.world.set(A, small_log_range());
+    setup.round();
+    setup.world.calls.borrow_mut().clear();
+    for _ in 0..60 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    let queries = setup.world.count(A, "eth_getLogs") / 2;
+    assert!(queries <= 4 * 60, "{queries} queries in 60 rounds");
 }
 
 #[test]

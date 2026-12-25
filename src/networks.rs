@@ -22,6 +22,8 @@ impl Network {
     /// Blocks whose logs are asked again in the next rounds: about two and a half minutes. The log
     /// index of an endpoint can be behind its head without saying so, and a small reorg can move
     /// logs. An index that is further behind than this loses transfers of unknown tokens.
+    /// So can a shorter delay where an endpoint takes only narrow log queries: new blocks go first,
+    /// and the few queries left for this start at its oldest block.
     pub fn log_overlap(&self) -> u64 {
         self.lookback / 2
     }
@@ -45,13 +47,17 @@ pub fn built_in() -> Vec<Network> {
             "https://etherscan.io",
             25,
             &[
+                "https://rpc.fullsend.to",
+                "https://public-eth.nownodes.io",
                 "https://gateway.tenderly.co/public/mainnet",
                 "https://eth-mainnet.public.blastapi.io",
-                "https://rpc.mevblocker.io",
                 // no eth_call, so it cannot read TOKENS balances; good for the coin and for logs
                 "https://rpc.flashbots.net",
+                "https://rpc.mevblocker.io",
                 // refuses log queries without a contract address; good for balances
                 "https://ethereum-rpc.publicnode.com",
+                // has no log queries at all; good for balances
+                "https://ethereum-json-rpc.stakely.io",
             ],
         ),
         network(
