@@ -47,13 +47,17 @@ pub fn built_in() -> Vec<Network> {
             "https://etherscan.io",
             25,
             &[
+                "https://rpc.fullsend.to",
+                "https://public-eth.nownodes.io",
                 "https://gateway.tenderly.co/public/mainnet",
                 "https://eth-mainnet.public.blastapi.io",
-                "https://rpc.mevblocker.io",
                 // no eth_call, so it cannot read TOKENS balances; good for the coin and for logs
                 "https://rpc.flashbots.net",
+                "https://rpc.mevblocker.io",
                 // refuses log queries without a contract address; good for balances
                 "https://ethereum-rpc.publicnode.com",
+                // has no log queries at all; good for balances
+                "https://ethereum-json-rpc.stakely.io",
             ],
         ),
         network(
