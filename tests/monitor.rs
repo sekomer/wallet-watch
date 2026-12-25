@@ -209,6 +209,25 @@ fn a_flood_of_spam_is_counted_not_listed() {
 }
 
 #[test]
+fn a_flood_of_spam_does_not_hide_an_outgoing_transfer() {
+    let mut setup = started(&[A]);
+    for seed in 0..30 {
+        setup.world.transfer(1002, seed, SPAM, STRANGER, WALLET, 1);
+    }
+    setup.world.transfer(1003, 99, SPAM, WALLET, STRANGER, 500);
+    setup.world.mine(5);
+    setup.round();
+    let messages = setup.inbox.take();
+    let outgoing = messages[0].text.find("unknown token: OUT 5 ").unwrap();
+    assert!(outgoing < messages[0].text.find("unknown token: IN").unwrap());
+    assert_has(&messages[0], &[&hash(99)]);
+    assert_has(
+        messages.last().unwrap(),
+        &["and 11 more unknown token transfers"],
+    );
+}
+
+#[test]
 fn zero_amounts_are_dropped() {
     let mut setup = started(&[A]);
     setup.world.transfer(1002, 1, SPAM, WALLET, STRANGER, 0);

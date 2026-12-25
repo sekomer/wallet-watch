@@ -10,7 +10,7 @@ use crate::telegram::Message;
 use crate::watch::{Account, Direction, Kind, Movement, Quantity, Snapshot, Transfer, change};
 
 const COIN_DECIMALS: u8 = 18;
-/// Airdrop spam beyond this is only counted.
+/// Unknown token transfers beyond this are only counted.
 const MAX_UNKNOWN: usize = 20;
 
 /// What the best-effort lookups found.
@@ -31,33 +31,42 @@ pub fn movements(
     details: &Details,
     catching_up: bool,
 ) -> Message {
-    let (unknown, known): (Vec<&Movement>, Vec<&Movement>) = movements
+    let (mut unknown, known): (Vec<&Movement>, Vec<&Movement>) = movements
         .iter()
         .partition(|movement| matches!(movement.kind, Kind::Unknown { .. }));
+
+    let omitted = unknown.len().saturating_sub(MAX_UNKNOWN);
+    if omitted > 0 {
+        // anyone can send spam in, so what goes out takes the places first
+        unknown.sort_by_key(|movement| is_incoming(movement));
+        unknown.truncate(MAX_UNKNOWN);
+        unknown.sort_by_key(|movement| movement.wallet);
+    }
 
     let mut lines = vec![format!("{}, block {}", watched.network.name, now.block)];
     if catching_up {
         lines.push("just started, this may repeat what was sent before a restart".to_owned());
     }
     push_section(&mut lines, watched, now, &known, details);
-    push_section(
-        &mut lines,
-        watched,
-        now,
-        &unknown[..unknown.len().min(MAX_UNKNOWN)],
-        details,
-    );
-    if unknown.len() > MAX_UNKNOWN {
+    push_section(&mut lines, watched, now, &unknown, details);
+    if omitted > 0 {
         lines.push(String::new());
-        lines.push(format!(
-            "and {} more unknown token transfers",
-            unknown.len() - MAX_UNKNOWN
-        ));
+        lines.push(format!("and {omitted} more unknown token transfers"));
     }
     Message {
         text: lines.join("\n"),
         silent: known.is_empty(),
     }
+}
+
+fn is_incoming(movement: &Movement) -> bool {
+    matches!(
+        movement.kind,
+        Kind::Unknown {
+            direction: Direction::In,
+            ..
+        }
+    )
 }
 
 /// Writes movements, already sorted by wallet, under one heading per wallet.
