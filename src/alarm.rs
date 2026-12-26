@@ -1,9 +1,9 @@
-//! When the phone rings: a few times after a movement, as one ring may not wake anybody.
+//! When the phones ring: a few times after a movement, as one ring may not wake anybody.
 
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::bark::{Bark, TIMEOUT};
+use crate::bark::{Bark, TIMEOUT, at_once};
 use crate::log;
 
 const RINGS: u32 = 3;
@@ -53,44 +53,73 @@ impl Alarm {
     }
 }
 
-/// The alarm and the phone it rings.
-pub struct Phone {
+/// A phone and its own alarm: one that fails is tried again without ringing the others.
+struct Phone {
     bark: Bark,
     alarm: Alarm,
 }
 
 impl Phone {
-    pub fn new(bark: Bark) -> Self {
-        Self {
+    /// Tells the phones apart in a line; empty for a single phone without a label.
+    fn tag(&self) -> String {
+        let name = self.bark.name();
+        name.map_or_else(String::new, |name| format!(" ({name})"))
+    }
+}
+
+/// The phones that a movement rings, possibly none.
+pub struct Phones(Vec<Phone>);
+
+impl Phones {
+    pub fn new(barks: Vec<Bark>) -> Self {
+        let phone = |bark| Phone {
             bark,
             alarm: Alarm::default(),
+        };
+        Self(barks.into_iter().map(phone).collect())
+    }
+
+    /// Asks once whether the keys are accepted, and says so in one line for each phone.
+    pub fn check(&self) -> Vec<String> {
+        let barks: Vec<&Bark> = self.0.iter().map(|phone| &phone.bark).collect();
+        let results = at_once(&barks, Bark::check);
+        self.0
+            .iter()
+            .zip(results)
+            .map(|(phone, result)| match result {
+                Ok(()) => format!("phone alarm{}: connected", phone.tag()),
+                Err(error) => format!("phone alarm{}: NOT working, {error}", phone.tag()),
+            })
+            .collect()
+    }
+
+    pub fn raise(&mut self, now: Instant) {
+        for phone in &mut self.0 {
+            phone.alarm.raise(now);
         }
     }
 
-    /// Asks once whether the key is accepted, and says so in one line.
-    pub fn check(&self) -> String {
-        match self.bark.check() {
-            Ok(()) => "phone alarm: connected".to_owned(),
-            Err(error) => format!("phone alarm: NOT working, {error}"),
-        }
-    }
-
-    pub fn raise(&mut self) {
-        self.alarm.raise(Instant::now());
-    }
-
-    pub fn ring_if_due(&mut self) {
-        if self.alarm.due_in(Instant::now()) != Some(Duration::ZERO) {
-            return;
-        }
-        let result = self.bark.ring();
-        // the gaps start when the request is over, however long it took
-        let now = Instant::now();
-        match result {
-            Ok(()) => self.alarm.rang(now),
-            Err(error) => {
-                if self.alarm.failed(now) {
-                    log!("warning: the phone did not ring, trying again: {error}");
+    /// Rings the phones that are due at `now`, all at the same time.
+    pub fn ring_if_due(&mut self, now: Instant) {
+        let mut due: Vec<&mut Phone> = self
+            .0
+            .iter_mut()
+            .filter(|phone| phone.alarm.due_in(now) == Some(Duration::ZERO))
+            .collect();
+        let started = Instant::now();
+        let barks: Vec<&Bark> = due.iter().map(|phone| &phone.bark).collect();
+        let results = at_once(&barks, Bark::ring);
+        // The gaps start when the requests are over, however long they took. They start together:
+        // phones that drift apart would each cost a timeout of their own.
+        let now = now + started.elapsed();
+        for (phone, result) in due.iter_mut().zip(results) {
+            match result {
+                Ok(()) => phone.alarm.rang(now),
+                Err(error) => {
+                    if phone.alarm.failed(now) {
+                        let tag = phone.tag();
+                        log!("warning: the phone{tag} did not ring, trying again: {error}");
+                    }
                 }
             }
         }
@@ -105,14 +134,16 @@ impl Phone {
             let rested = now - start;
             let time = time.saturating_sub(rested);
             let round_left = round_left.saturating_sub(rested);
-            let due = self.alarm.due_in(now);
-            let Some(wait) = due.filter(|&wait| wait <= time && wait + TIMEOUT <= round_left)
+            let next = self.0.iter().filter_map(|phone| phone.alarm.due_in(now));
+            let Some(wait) = next
+                .min()
+                .filter(|&wait| wait <= time && wait + TIMEOUT <= round_left)
             else {
                 sleep(time);
                 return;
             };
             sleep(wait);
-            self.ring_if_due();
+            self.ring_if_due(Instant::now());
         }
     }
 }
