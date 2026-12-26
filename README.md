@@ -15,7 +15,7 @@ It alerts first and looks for the transaction second, so a slow or limited endpo
 
 ## Minimal on purpose
 
-One thread, no async runtime, no database, nothing written to disk, and almost no logs.
+One thread (a few more for a moment when several phones ring), no async runtime, no database, nothing written to disk, and almost no logs.
 
 Measured in Docker on arm64, watching one wallet on each of the four built-in networks: about 5-6 MB of memory, close to zero CPU, and a 3.3 MB image.
 
@@ -42,6 +42,14 @@ A Telegram message may not wake you. With the free [Bark](https://github.com/Fin
 
 It rings only for the native coin and for tokens listed in `TOKENS`: three times, 40 seconds apart. Unknown tokens and warnings never ring. The start message says `phone alarm: connected` once the key is accepted, but that doesn't prove your phone makes a sound. Try it once: open the test URL in a browser with `?level=critical&volume=5&call=1` added.
 
+To ring several phones, list their keys, each with an optional label:
+
+```sh
+BARK_TOKEN='replace-with-key-1=Alice,replace-with-key-2=Bob'
+```
+
+They ring at the same time, and one that can't be reached is tried again without ringing the others. The start message then has a line for each phone, like `phone alarm (Alice): connected`. A phone without a label is called by its place, like `phone 2`. Anyone who has a key can ring that phone, so treat keys as secrets.
+
 The push goes through Bark's server and Apple with a fixed text. It never contains an address, label, network or amount.
 
 ## Settings
@@ -54,7 +62,7 @@ Everything comes from environment variables. See [.env.example](.env.example).
 | `TELEGRAM_CHAT_ID` | yes | Chat that receives the messages |
 | `WATCH` | yes | `network:0xaddress` or `network:0xaddress=Label`, separated by commas or new lines |
 | `TOKENS` | no | Known tokens as `network:0xcontract=SYMBOL:decimals`. Their balances are checked directly |
-| `BARK_TOKEN` | no | Device key from the Bark app. Turns the phone alarm on |
+| `BARK_TOKEN` | no | Turns the phone alarm on. Device key from the Bark app as `key` or `key=Label`, several separated by commas or new lines |
 | `POLL_SECONDS` | no | Seconds between rounds. Default 60, minimum 10 |
 | `NETWORK_<NAME>` | no | `COIN\|explorer url\|rpc1,rpc2`. Adds a network or replaces a built-in one |
 
