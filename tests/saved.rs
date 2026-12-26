@@ -254,29 +254,47 @@ fn transfers_of_a_long_stop_are_read_as_far_as_is_reasonable() {
 
 #[test]
 fn old_transfers_that_no_endpoint_has_do_not_hold_up_new_ones() {
-    let dir = TempDir::new("pruned_logs");
-    let mut setup = started(&[A], &dir);
-    let pruned = Faults {
-        busy_before: Some(3000),
-        ..Faults::default()
-    };
-    setup.world.set(A, pruned);
-    setup.world.mine(3000);
-    setup.restart(watched(&[A]), &dir);
-    let new = setup.world.chain.borrow().head;
-    setup.world.transfer(new, 1, SPAM, STRANGER, WALLET, 1);
-    for _ in 0..20 {
-        setup.world.mine(5);
-        setup.round();
+    let faults = [
+        Faults {
+            log_history: Some(250),
+            ..Faults::default()
+        },
+        Faults {
+            busy_before: Some(3000),
+            ..Faults::default()
+        },
+    ];
+    for faults in faults {
+        let dir = TempDir::new("pruned_logs");
+        let mut setup = started(&[A], &dir);
+        setup.world.set(A, faults);
+        setup.world.mine(3000);
+        setup.restart(watched(&[A]), &dir);
+        for _ in 0..10 {
+            setup.world.mine(5);
+            setup.round();
+        }
+        setup.inbox.none();
+        let new = setup.world.chain.borrow().head;
+        setup.world.transfer(new, 1, SPAM, STRANGER, WALLET, 1);
+        setup.world.calls.borrow_mut().clear();
+        for _ in 0..3 {
+            setup.world.mine(5);
+            setup.round();
+        }
+        let messages = setup.inbox.take();
+        assert_eq!(messages.len(), 2, "{messages:#?}");
+        let lost = ["blocks 1001 to 3", "not checked, no endpoint has them"];
+        assert_has(&messages[0].text, &lost);
+        assert_has(&messages[1].text, &[&hash(1)]);
+        let queries = setup.world.count(A, "eth_getLogs") / 2;
+        assert!(queries <= 20, "{queries} queries in 3 rounds");
+        for _ in 0..15 {
+            setup.world.mine(5);
+            setup.round();
+        }
+        setup.inbox.none();
     }
-    let messages = setup.inbox.take();
-    let texts: Vec<&str> = messages.iter().map(|m| m.text.as_str()).collect();
-    let lost = texts.iter().filter(|text| text.contains("not checked"));
-    assert_eq!(lost.count(), 1, "{texts:#?}");
-    assert_has(
-        &texts.join("\n"),
-        &["blocks 1001 to 3", "no endpoint has them", &hash(1)],
-    );
 }
 
 /// Breaks the file with `damage`, and expects one warning and the look-back of a watch without

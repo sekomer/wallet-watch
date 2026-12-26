@@ -343,6 +343,8 @@ impl Monitor {
                     self.notice(format!("{name}: token transfers are readable again"));
                 }
             }
+            // the old blocks may be the reason, and giving up on them has its own line
+            Some(_) if self.catching_up.is_some() => self.logs_health.last_good = round.now,
             Some(error) => {
                 if self.logs_health.bad(round.now) {
                     self.notice(format!(
@@ -400,6 +402,7 @@ impl Monitor {
                 // endpoints may no longer have logs that old, and new ones must not wait for them
                 self.not_checked(scanned, recent, &format!("no endpoint has them ({error})"));
                 logs.coverage = Coverage::starting_after(recent);
+                self.pool.forget_log_failures();
                 self.catching_up = None;
             }
         }

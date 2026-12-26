@@ -413,6 +413,15 @@ impl Pool {
         }
     }
 
+    /// Asks all endpoints for logs again, with wide queries: they failed at blocks that are given up.
+    pub fn forget_log_failures(&mut self) {
+        for endpoint in &mut self.endpoints {
+            endpoint.logs_retry_at = endpoint.retry_at;
+            endpoint.log_range = MAX_LOG_RANGE;
+            endpoint.recheck_range = MAX_LOG_RANGE;
+        }
+    }
+
     /// Leaves the logs of an endpoint alone for a while.
     fn logs_failed(&mut self, index: usize, now: Instant, error: &Error) -> String {
         let endpoint = &mut self.endpoints[index];

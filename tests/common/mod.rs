@@ -47,6 +47,8 @@ pub struct Faults {
     pub slow_log_range: Option<u64>,
     /// Is too busy for log queries that start before this block.
     pub busy_before: Option<u64>,
+    /// Refuses log queries that start more than this many blocks back.
+    pub log_history: Option<u64>,
     /// Has no state older than this many blocks.
     pub history: Option<u64>,
     /// What it says then, in place of a refusal that names the reason.
@@ -308,6 +310,12 @@ impl Chain {
         }
         if faults.busy_before.is_some_and(|block| from < block) {
             return Err(Error::Http(429));
+        }
+        if faults
+            .log_history
+            .is_some_and(|kept| from + kept < self.head)
+        {
+            return Err(refused("only the latest blocks are served"));
         }
         if faults.empty_logs {
             return Ok(json!([]));
