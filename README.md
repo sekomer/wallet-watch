@@ -107,7 +107,7 @@ On [Railway](https://railway.com):
 
 ## Networks
 
-It works with any EVM network. Some are built in, with public endpoints: see [src/networks.rs](src/networks.rs) for their names.
+It works with any EVM network. Many popular ones are built in, such as Ethereum, Base, Arbitrum and BNB Smart Chain, with free public endpoints: see [src/networks.rs](src/networks.rs) for their names.
 
 Add another EVM network with a variable, then use its lowercase name in `WATCH`:
 

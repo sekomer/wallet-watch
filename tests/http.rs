@@ -166,6 +166,7 @@ fn only_a_refusal_that_names_the_reason_means_missing_history() {
         "height 100 is not available, lowest height is 200",
         "insufficient changesets to revert to block #100. Available changeset range: 200..=300",
         "Archive requests require a personal token.",
+        "invalid argument: block is more than 127 blocks behind chain head",
     ] {
         assert!(rpc(refusal).is_missing_history(), "{refusal}");
     }

@@ -29,6 +29,7 @@ impl Network {
     }
 }
 
+/// In alphabetical order. The first endpoints of each have wide log queries and older balances.
 pub fn built_in() -> Vec<Network> {
     let network =
         |name: &str, chain_id, coin: &str, explorer: &str, lookback, rpcs: &[&str]| Network {
@@ -40,6 +41,83 @@ pub fn built_in() -> Vec<Network> {
             rpcs: rpcs.iter().map(|&rpc| rpc.to_owned()).collect(),
         };
     vec![
+        network(
+            "arbitrum",
+            42161,
+            "ETH",
+            "https://arbiscan.io",
+            1000,
+            &[
+                "https://arb1.arbitrum.io/rpc",
+                "https://rpc-arbitrum.blockmachine.io",
+                // log queries over 100 blocks at most, the next one 50
+                "https://arbitrum-one.rpc.sentio.xyz",
+                "https://arbitrum-one-public.nodies.app",
+                // refuses log queries without a contract address; good for balances
+                "https://arbitrum-one-rpc.publicnode.com",
+            ],
+        ),
+        network(
+            "avalanche",
+            43114,
+            "AVAX",
+            "https://snowtrace.io",
+            280,
+            &[
+                "https://avalanche-mainnet.gateway.tenderly.co",
+                "https://avax.api.pocket.network",
+                // log queries over 100 blocks at most, the next one 10
+                "https://avalanche.rpc.sentio.xyz",
+                "https://api.avax.network/ext/bc/C/rpc",
+                // refuses log queries without a contract address; good for balances
+                "https://avalanche-c-chain-rpc.publicnode.com",
+            ],
+        ),
+        network(
+            "base",
+            8453,
+            "ETH",
+            "https://basescan.org",
+            1500,
+            &[
+                "https://base.public.blockpi.network/v1/rpc/public",
+                "https://base.gateway.tenderly.co",
+                "https://base.api.pocket.network",
+                "https://base.rpc.blxrbdn.com",
+                // these two refuse the log queries; good for balances
+                "https://mainnet.base.org",
+                "https://base-rpc.publicnode.com",
+            ],
+        ),
+        network(
+            "bnb",
+            56,
+            "BNB",
+            "https://bscscan.com",
+            670,
+            &[
+                "https://rpc-bsc.blockmachine.io",
+                "https://56.rpc.thirdweb.com",
+                // log queries over 100 blocks at most
+                "https://bsc.rpc.sentio.xyz",
+                // only the newest 250 blocks
+                "https://rpc-bsc.48.club",
+                // these two refuse the log queries; good for balances
+                "https://bsc-rpc.publicnode.com",
+                "https://bsc-dataseed.bnbchain.org",
+            ],
+        ),
+        network(
+            "dymension",
+            1100,
+            "DYM",
+            "https://dym.fyi",
+            60,
+            &[
+                "https://evm-rpc.dymension.node75.org",
+                "https://rollapp.jrpc.cumulo.com.es",
+            ],
+        ),
         network(
             "ethereum",
             1,
@@ -61,14 +139,6 @@ pub fn built_in() -> Vec<Network> {
             ],
         ),
         network(
-            "sei",
-            1329,
-            "SEI",
-            "https://seiscan.io",
-            650,
-            &["https://evm-rpc.sei-apis.com"],
-        ),
-        network(
             "megaeth",
             4326,
             "ETH",
@@ -77,15 +147,43 @@ pub fn built_in() -> Vec<Network> {
             &["https://mainnet.megaeth.com/rpc"],
         ),
         network(
-            "dymension",
-            1100,
-            "DYM",
-            "https://dym.fyi",
-            60,
+            "optimism",
+            10,
+            "ETH",
+            "https://optimistic.etherscan.io",
+            150,
             &[
-                "https://evm-rpc.dymension.node75.org",
-                "https://rollapp.jrpc.cumulo.com.es",
+                "https://mainnet.optimism.io",
+                "https://optimism.gateway.tenderly.co",
+                "https://op.api.pocket.network",
+                "https://optimism.public.blockpi.network/v1/rpc/public",
+                // refuses log queries without a contract address; good for balances
+                "https://optimism-rpc.publicnode.com",
             ],
+        ),
+        network(
+            "polygon",
+            137,
+            "POL",
+            "https://polygonscan.com",
+            200,
+            &[
+                "https://rpc-mainnet.matic.quiknode.pro",
+                "https://polygon.gateway.tenderly.co",
+                // log queries over 100 blocks at most
+                "https://polygon.drpc.org",
+                // these two may refuse log queries without a contract address; good for balances
+                "https://poly.api.pocket.network",
+                "https://polygon-bor-rpc.publicnode.com",
+            ],
+        ),
+        network(
+            "sei",
+            1329,
+            "SEI",
+            "https://seiscan.io",
+            650,
+            &["https://evm-rpc.sei-apis.com"],
         ),
     ]
 }

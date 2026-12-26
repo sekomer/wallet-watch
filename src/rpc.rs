@@ -47,7 +47,7 @@ impl Error {
     /// Whether the endpoint says that it no longer keeps the state of a block. Nodes word this
     /// differently. What is not listed here counts as a failure that may pass.
     pub fn is_missing_history(&self) -> bool {
-        const WORDINGS: [&str; 7] = [
+        const WORDINGS: [&str; 8] = [
             "missing trie node",
             "historical state",
             "pruned",
@@ -55,6 +55,7 @@ impl Error {
             "changeset",
             "lowest height",
             "archive",
+            "behind chain head",
         ];
         let Self::Rpc { message, .. } = self else {
             return false;
