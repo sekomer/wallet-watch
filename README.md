@@ -15,7 +15,7 @@ It alerts first and looks for the transaction second, so a slow or limited endpo
 
 ## Minimal on purpose
 
-One thread (a few more for a moment when several phones ring), no async runtime, no database, nothing written to disk, and almost no logs.
+One thread (a few more for a moment when several phones ring), no async runtime, no database, nothing written to disk unless you turn on [saved state](#saved-state-optional), and almost no logs.
 
 Measured in Docker on arm64, watching one wallet on each of four networks: about 5-6 MB of memory, close to zero CPU, and a 3.3 MB image.
 
@@ -52,6 +52,16 @@ They ring at the same time, and one that can't be reached is tried again without
 
 The push goes through Bark's server and Apple with a fixed text. It never contains an address, label, network or amount.
 
+## Saved state (optional)
+
+Without it, a start looks back about 5 minutes, so a movement during a longer stop goes unnoticed. Set `STATE_DIR` to a directory that survives restarts, and the last seen balances and nonces are kept there, in one small file per network. The next start compares with them, however long the stop was, and reports what changed, with the phone alarm if it is on.
+
+Token transfers from the stop are read for about the last 6 hours, if an endpoint still has them. If some blocks are left out, a message says which. This matters for tokens that are not in `TOKENS`, and an old movement may come without its transaction link.
+
+On Railway, attach a volume to the service with `/data` as its mount path, and set `STATE_DIR=/data` and `RAILWAY_RUN_UID=0`. Volumes belong to root, and the image runs as another user without the second variable. With Docker, add `--user 0 -v wallet-watch:/data -e STATE_DIR=/data`.
+
+The start message says `saved state: on`, or `NOT working` with the reason. If it still says `nothing saved yet` after a redeploy, the directory did not survive. A file that is damaged or can't be written never stops the service: it tells you and goes on without it.
+
 ## Settings
 
 Everything comes from environment variables. See [.env.example](.env.example).
@@ -63,6 +73,7 @@ Everything comes from environment variables. See [.env.example](.env.example).
 | `WATCH` | yes | `network:0xaddress` or `network:0xaddress=Label`, separated by commas or new lines |
 | `TOKENS` | no | Known tokens as `network:0xcontract=SYMBOL:decimals`. Their balances are checked directly |
 | `BARK_TOKEN` | no | Turns the phone alarm on. Device key from the Bark app as `key` or `key=Label`, several separated by commas or new lines |
+| `STATE_DIR` | no | Directory for the saved state. It must exist and be writable. Not used by `--check` |
 | `POLL_SECONDS` | no | Seconds between rounds. Default 60, minimum 10 |
 | `NETWORK_<NAME>` | no | `COIN\|explorer url\|rpc1,rpc2`. Adds a network or replaces a built-in one |
 
@@ -110,7 +121,8 @@ WATCH='example:0x1111111111111111111111111111111111111111=Main'
 - Movements are read about once per round, so about a minute late by default.
 - A coin amount that arrives and leaves within one round and nets to zero shows up only through the nonce, and only if your wallet sent the outgoing transaction.
 - ERC-1155 transfers are not covered.
-- After a restart it looks back about 5 minutes (100 blocks on networks you add), less if the endpoint no longer serves that state. If reading it fails for another reason, it keeps trying for 10 minutes before it goes on without and tells you. Older movements from the downtime are not reported as transactions, and messages from the first round may repeat ones you already got, with the phone alarm if it is on.
+- Without `STATE_DIR`, after a restart it looks back about 5 minutes (100 blocks on networks you add), less if the endpoint no longer serves that state. If reading it fails for another reason, it keeps trying for 10 minutes before it goes on without and tells you. Older movements from the downtime are not reported as transactions, and messages from the first round may repeat ones you already got, with the phone alarm if it is on.
+- With `STATE_DIR`, a crash before Telegram accepted a message repeats that message and its alarm. Once it is accepted, rings that were still to come are lost with a restart.
 - While Telegram can't be reached, the phone still rings for the first movement, but a network with an undelivered message is not read again until Telegram accepts it.
 - Free public RPC endpoints can throttle or fail. It rotates between them and warns you if a network has had no working endpoint for 10 minutes.
 
