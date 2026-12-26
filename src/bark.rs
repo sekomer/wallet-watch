@@ -47,13 +47,14 @@ impl Bark {
         }))
     }
 
-    /// Finds out whether the key is accepted, without a sound. It cannot prove that a ring is heard.
+    /// Finds out whether the key is accepted, with an ordinary notification that a muted phone keeps
+    /// quiet about. It cannot prove that a ring is heard.
     pub fn check(&self) -> Result<(), String> {
         self.push(json!({
             "device_key": self.settings.token,
             "title": "wallet-watch",
             "body": "Phone alarm is connected.",
-            "level": "passive",
+            "level": "active",
         }))
     }
 

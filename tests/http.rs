@@ -354,7 +354,7 @@ fn the_check_of_the_key_is_quiet() {
         "device_key": KEY,
         "title": "wallet-watch",
         "body": "Phone alarm is connected.",
-        "level": "passive",
+        "level": "active",
     });
     assert_eq!(requests.recv().unwrap(), ("/push".to_owned(), expected));
 }

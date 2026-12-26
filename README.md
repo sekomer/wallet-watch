@@ -40,7 +40,7 @@ A Telegram message may not wake you. With the free [Bark](https://github.com/Fin
 1. Install Bark, open it and allow notifications, critical alerts included.
 2. The app shows a test URL, `https://api.day.app/<key>/...`. Set `BARK_TOKEN` to the key alone.
 
-It rings only for the native coin and for tokens listed in `TOKENS`: three times, 40 seconds apart. Unknown tokens and warnings never ring. The start message says `phone alarm: connected` once the key is accepted, but that doesn't prove your phone makes a sound. Try it once: open the test URL in a browser with `?level=critical&volume=5&call=1` added.
+It rings only for the native coin and for tokens listed in `TOKENS`: three times, 40 seconds apart. Unknown tokens and warnings never ring. At every start the phone gets an ordinary notification, and the start message says `phone alarm: connected` once the key is accepted, but that doesn't prove the alarm is heard. Try it once: open the test URL in a browser with `?level=critical&volume=5&call=1` added.
 
 To ring several phones, list their keys, each with an optional label:
 
