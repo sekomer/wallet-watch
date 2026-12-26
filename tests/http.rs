@@ -1,4 +1,4 @@
-//! The HTTP side of RPC and Telegram, against a local server with canned answers.
+//! The HTTP side of RPC, Telegram and Bark, against a local server with canned answers.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -8,13 +8,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wallet_watch::address::Address;
-use wallet_watch::config::{Env, TelegramSettings};
+use wallet_watch::alarm::Phone;
+use wallet_watch::bark::Bark;
+use wallet_watch::config::{BarkSettings, Env, TelegramSettings};
 use wallet_watch::rpc::{Call, Client, Error, Http, Result, Transport};
 use wallet_watch::telegram::{Message, Notifier, Telegram};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 /// Not a real token, and not shaped like one.
 const TOKEN: &str = "1:not-a-real-token";
+/// Not a real key either.
+const KEY: &str = "not-a-real-key";
 
 /// Answers one request per canned (status, body), then closes. Yields the requests it got as
 /// (path, body).
@@ -301,4 +305,119 @@ fn telegram_errors_never_show_the_token() {
         let error = telegram(url).send(&message(false)).unwrap_err();
         assert!(!error.contains("not-a-real-token"), "{error}");
     }
+}
+
+fn bark(url: &str) -> Bark {
+    let env = Env::new([("BARK_TOKEN".to_owned(), KEY.to_owned())]);
+    Bark::new(url, BarkSettings::from_env(&env).unwrap())
+}
+
+fn accepted() -> (u16, String) {
+    (200, r#"{"code":200,"message":"success"}"#.to_owned())
+}
+
+/// What the server says to a key it does not know, if it quoted the key.
+fn unknown_key() -> (u16, String) {
+    let message = format!("failed to get device token:\n[{KEY}] not found");
+    (400, json!({"code": 400, "message": message}).to_string())
+}
+
+#[test]
+fn a_ring_is_loud_and_says_nothing_about_the_wallet() {
+    let (url, requests) = serve(vec![accepted()]);
+    bark(&url).ring().unwrap();
+    let expected = json!({
+        "device_key": KEY,
+        "title": "wallet-watch",
+        "body": "A watched wallet moved. Details are in Telegram.",
+        "level": "critical",
+        "volume": 5,
+        "call": "1",
+        "sound": "alarm",
+    });
+    assert_eq!(requests.recv().unwrap(), ("/push".to_owned(), expected));
+}
+
+#[test]
+fn the_check_of_the_key_is_quiet() {
+    let (url, requests) = serve(vec![accepted()]);
+    bark(&url).check().unwrap();
+    let expected = json!({
+        "device_key": KEY,
+        "title": "wallet-watch",
+        "body": "Phone alarm is connected.",
+        "level": "passive",
+    });
+    assert_eq!(requests.recv().unwrap(), ("/push".to_owned(), expected));
+}
+
+#[test]
+fn only_code_200_from_bark_counts_as_accepted() {
+    for (status, body) in [
+        (200, r#"{"code":400,"message":"no"}"#),
+        (200, r#"{"message":"success"}"#),
+        (200, "<html>login</html>"),
+        (500, r#"{"code":200,"message":"success"}"#),
+        (502, ""),
+    ] {
+        let (url, _requests) = serve(vec![(status, body.to_owned())]);
+        assert!(bark(&url).ring().is_err(), "{status} {body}");
+    }
+}
+
+#[test]
+fn bark_errors_are_one_line_and_never_show_the_key() {
+    let (url, _requests) = serve(vec![unknown_key()]);
+    let error = bark(&url).ring().unwrap_err();
+    assert_eq!(
+        error,
+        "Bark refused the push: 400 failed to get device token:[<key>] not found"
+    );
+    for url in ["http://127.0.0.1:1", "http://bad host", "nonsense"] {
+        let error = bark(url).ring().unwrap_err();
+        assert!(error.starts_with("Bark is unreachable: "), "{error}");
+        assert!(!error.contains(KEY), "{error}");
+    }
+}
+
+#[test]
+fn the_start_line_tells_whether_the_key_was_accepted() {
+    let (url, _requests) = serve(vec![accepted()]);
+    assert_eq!(Phone::new(bark(&url)).check(), "phone alarm: connected");
+    let (url, _requests) = serve(vec![unknown_key()]);
+    assert_eq!(
+        Phone::new(bark(&url)).check(),
+        "phone alarm: NOT working, \
+         Bark refused the push: 400 failed to get device token:[<key>] not found"
+    );
+}
+
+#[test]
+fn the_phone_rings_during_a_rest_only_if_the_round_has_room_for_it() {
+    let (url, requests) = serve(vec![accepted(), accepted()]);
+    let mut phone = Phone::new(bark(&url));
+    let rest = Duration::from_millis(50);
+    phone.rest(rest, Duration::from_secs(60));
+    phone.raise();
+    phone.rest(rest, Duration::from_secs(5));
+    assert!(requests.try_recv().is_err());
+
+    let started = Instant::now();
+    phone.rest(rest, Duration::from_secs(60));
+    assert!(started.elapsed() >= rest);
+    phone.ring_if_due();
+    assert_eq!(requests.try_iter().count(), 1);
+}
+
+#[test]
+fn a_failed_ring_is_not_repeated_at_once() {
+    let (url, requests) = serve(vec![(502, String::new()), accepted()]);
+    let mut phone = Phone::new(bark(&url));
+    phone.raise();
+    for _ in 0..3 {
+        phone.ring_if_due();
+        phone.raise();
+        phone.rest(Duration::from_millis(5), Duration::from_secs(60));
+    }
+    assert_eq!(requests.try_iter().count(), 1);
 }

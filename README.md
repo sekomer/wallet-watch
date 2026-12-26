@@ -33,6 +33,17 @@ Measured in Docker on arm64, watching one wallet on each of the four built-in ne
 
    Look for `"chat":{"id":...}` in the reply. If the result is empty, send your bot a message and run it again.
 
+## Phone alarm (optional)
+
+A Telegram message may not wake you. With the free [Bark](https://github.com/Finb/Bark) app, a movement also rings your iPhone, even when it is muted.
+
+1. Install Bark, open it and allow notifications, critical alerts included.
+2. The app shows a test URL, `https://api.day.app/<key>/...`. Set `BARK_TOKEN` to the key alone.
+
+It rings only for the native coin and for tokens listed in `TOKENS`: three times, 40 seconds apart. Unknown tokens and warnings never ring. The start message says `phone alarm: connected` once the key is accepted, but that doesn't prove your phone makes a sound. Try it once: open the test URL in a browser with `?level=critical&volume=5&call=1` added.
+
+The push goes through Bark's server and Apple with a fixed text. It never contains an address, label, network or amount.
+
 ## Settings
 
 Everything comes from environment variables. See [.env.example](.env.example).
@@ -43,6 +54,7 @@ Everything comes from environment variables. See [.env.example](.env.example).
 | `TELEGRAM_CHAT_ID` | yes | Chat that receives the messages |
 | `WATCH` | yes | `network:0xaddress` or `network:0xaddress=Label`, separated by commas or new lines |
 | `TOKENS` | no | Known tokens as `network:0xcontract=SYMBOL:decimals`. Their balances are checked directly |
+| `BARK_TOKEN` | no | Device key from the Bark app. Turns the phone alarm on |
 | `POLL_SECONDS` | no | Seconds between rounds. Default 60, minimum 10 |
 | `NETWORK_<NAME>` | no | `COIN\|explorer url\|rpc1,rpc2`. Adds a network or replaces a built-in one |
 
@@ -97,7 +109,8 @@ WATCH='example:0x1111111111111111111111111111111111111111=Main'
 - Movements are read about once per round, so about a minute late by default.
 - A coin amount that arrives and leaves within one round and nets to zero shows up only through the nonce, and only if your wallet sent the outgoing transaction.
 - ERC-1155 transfers are not covered.
-- After a restart it looks back about 5 minutes (100 blocks on networks you add), less if the endpoint no longer serves that state. If reading it fails for another reason, it keeps trying for 10 minutes before it goes on without and tells you. Older movements from the downtime are not reported as transactions, and messages from the first round may repeat ones you already got.
+- After a restart it looks back about 5 minutes (100 blocks on networks you add), less if the endpoint no longer serves that state. If reading it fails for another reason, it keeps trying for 10 minutes before it goes on without and tells you. Older movements from the downtime are not reported as transactions, and messages from the first round may repeat ones you already got, with the phone alarm if it is on.
+- While Telegram can't be reached, the phone still rings for the first movement, but a network with an undelivered message is not read again until Telegram accepts it.
 - Free public RPC endpoints can throttle or fail. It rotates between them and warns you if a network has had no working endpoint for 10 minutes.
 
 ## Development

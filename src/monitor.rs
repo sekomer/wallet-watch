@@ -47,6 +47,8 @@ pub struct Monitor {
     /// The state to adopt once `outbox` is empty.
     next: Option<State>,
     outbox: VecDeque<Message>,
+    /// A known balance moved and nobody has asked about it yet.
+    alarm: bool,
     tokens: HashMap<Address, TokenInfo>,
     rpc_health: Health,
     logs_health: Health,
@@ -86,6 +88,7 @@ impl Monitor {
             state: None,
             next: None,
             outbox: VecDeque::new(),
+            alarm: false,
             tokens: HashMap::new(),
             rpc_health: health(),
             logs_health: health(),
@@ -227,6 +230,7 @@ impl Monitor {
                 movements.len(),
                 now.block
             );
+            self.alarm |= !message.silent;
             self.queue(message);
         }
 
@@ -304,6 +308,12 @@ impl Monitor {
             self.state = Some(next);
         }
         Ok(())
+    }
+
+    /// Whether a movement worth waking somebody for was found since the last call. It does not wait
+    /// for the message about it to be delivered.
+    pub fn take_alarm(&mut self) -> bool {
+        std::mem::take(&mut self.alarm)
     }
 
     pub fn delivered(&self) -> bool {

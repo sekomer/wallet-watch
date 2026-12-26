@@ -193,6 +193,73 @@ fn a_real_movement_next_to_spam_is_loud() {
 }
 
 #[test]
+fn a_change_of_a_known_balance_raises_the_alarm_once() {
+    let changes: [fn(&mut World); 4] = [
+        |world| world.native(1002, 6 * ETHER, 1),
+        |world| world.native(1002, 5 * ETHER, 2),
+        |world| world.usdt(1002, 70_000_000),
+        |world| {
+            world.transfer(1002, 1, USDT, STRANGER, WALLET, 1_000_000);
+            world.usdt(1002, 101_000_000);
+            world.transfer(1002, 2, SPAM, STRANGER, WALLET, 1);
+        },
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let mut setup = started(&[A]);
+        assert!(!setup.monitor.take_alarm());
+        change(&mut setup.world);
+        setup.world.mine(5);
+        setup.round();
+        assert!(setup.monitor.take_alarm(), "change {index}");
+        assert!(!setup.monitor.take_alarm(), "change {index}");
+        setup.world.mine(5);
+        setup.round();
+        assert!(!setup.monitor.take_alarm(), "change {index}");
+    }
+}
+
+#[test]
+fn unknown_tokens_and_warnings_do_not_raise_the_alarm() {
+    let mut setup = started(&[A]);
+    setup.world.transfer(1002, 1, SPAM, WALLET, STRANGER, 12345);
+    setup.world.mine(5);
+    setup.round();
+    assert!(setup.inbox.one().silent);
+    let down = Faults {
+        down: true,
+        ..Faults::default()
+    };
+    setup.world.set(A, down);
+    for _ in 0..15 {
+        setup.round();
+    }
+    assert!(!setup.inbox.one().silent);
+    setup.world.set(A, Faults::default());
+    setup.world.mine(5);
+    setup.round();
+    assert_eq!(setup.inbox.one().text, "test: watching again");
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
+fn a_movement_that_telegram_refuses_raises_the_alarm_once() {
+    let mut setup = started(&[A]);
+    setup.inbox.accept.set(Some(0));
+    setup.world.native(1002, 6 * ETHER, 1);
+    setup.world.mine(5);
+    setup.round();
+    assert!(setup.monitor.take_alarm());
+    for _ in 0..3 {
+        setup.world.mine(5);
+        setup.round();
+    }
+    setup.inbox.accept.set(None);
+    setup.round();
+    setup.inbox.one();
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
 fn a_flood_of_spam_is_counted_not_listed() {
     let mut setup = started(&[A]);
     for seed in 0..500 {
