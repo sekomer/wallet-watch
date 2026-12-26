@@ -11,7 +11,7 @@ use crate::networks::{self, DEFAULT_LOOKBACK, Network};
 const DEFAULT_POLL_SECONDS: u64 = 60;
 const MIN_POLL_SECONDS: u64 = 10;
 const NETWORK_PREFIX: &str = "NETWORK_";
-/// The shortest text without a space that may be a pasted key and not somebody's name.
+/// The shortest word that may be a pasted key and not part of a name.
 const KEY_LENGTH: usize = 20;
 
 pub struct Config {
@@ -109,9 +109,10 @@ impl BarkSettings {
             if token.is_empty() || phones.iter().any(|phone| phone.token == token) {
                 continue;
             }
-            // `Label=key` is an easy mistake, and names are shown
+            // `Label=key` and a forgotten comma are easy mistakes, and names are shown
             let is_name = |label: &&str| {
-                label.contains(char::is_whitespace) || label.chars().count() < KEY_LENGTH
+                let mut words = label.split_whitespace();
+                !label.contains('=') && words.all(|word| word.chars().count() < KEY_LENGTH)
             };
             phones.push(Self {
                 token: token.to_owned(),
@@ -502,5 +503,12 @@ mod tests {
             [named("Alice", "phone 1"), named("Bob", "phone 2")]
         );
         assert_eq!(phones(&format!("Alice={secret}"))[0].1, None);
+        for value in [
+            format!("key=Alice {secret}=Bob"),
+            format!("key=Alice {secret}"),
+            "key=Alice short=Bob".to_owned(),
+        ] {
+            assert_eq!(phones(&value), [("key".to_owned(), None)], "{value}");
+        }
     }
 }
