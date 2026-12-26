@@ -17,7 +17,7 @@ It alerts first and looks for the transaction second, so a slow or limited endpo
 
 One thread (a few more for a moment when several phones ring), no async runtime, no database, nothing written to disk, and almost no logs.
 
-Measured in Docker on arm64, watching one wallet on each of the four built-in networks: about 5-6 MB of memory, close to zero CPU, and a 3.3 MB image.
+Measured in Docker on arm64, watching one wallet on each of four networks: about 5-6 MB of memory, close to zero CPU, and a 3.3 MB image.
 
 ## Telegram setup
 
@@ -96,14 +96,7 @@ On [Railway](https://railway.com):
 
 ## Networks
 
-Built in:
-
-| Name | Coin |
-| --- | --- |
-| `ethereum` | ETH |
-| `sei` | SEI |
-| `megaeth` | ETH |
-| `dymension` | DYM |
+It works with any EVM network. Some are built in, with public endpoints: see [src/networks.rs](src/networks.rs) for their names.
 
 Add another EVM network with a variable, then use its lowercase name in `WATCH`:
 
