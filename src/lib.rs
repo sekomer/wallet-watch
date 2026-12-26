@@ -11,6 +11,7 @@ pub mod networks;
 pub mod pool;
 pub mod report;
 pub mod rpc;
+pub mod saved;
 pub mod telegram;
 pub mod watch;
 

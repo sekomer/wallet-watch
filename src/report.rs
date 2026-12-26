@@ -21,15 +21,24 @@ pub struct Details {
     pub tokens: HashMap<Address, TokenInfo>,
 }
 
+/// What a round is compared with.
+#[derive(Clone, Copy)]
+pub enum Since {
+    LastRound,
+    /// A few minutes before the start. An earlier run may have reported the same.
+    LookBack,
+    /// The block at which an earlier run ended.
+    SavedState(u64),
+}
+
 /// One message for all movements of a network in a round, known things first. It is silent only
-/// when all of it is about unknown tokens. `catching_up` marks the round after a start, which
-/// looks back over blocks that an earlier run may have reported already.
+/// when all of it is about unknown tokens.
 pub fn movements(
     watched: &Watched,
     now: &Snapshot,
     movements: &[Movement],
     details: &Details,
-    catching_up: bool,
+    since: Since,
 ) -> Message {
     let (mut unknown, known): (Vec<&Movement>, Vec<&Movement>) = movements
         .iter()
@@ -44,8 +53,14 @@ pub fn movements(
     }
 
     let mut lines = vec![format!("{}, block {}", watched.network.name, now.block)];
-    if catching_up {
-        lines.push("just started, this may repeat what was sent before a restart".to_owned());
+    match since {
+        Since::LastRound => {}
+        Since::LookBack => {
+            lines.push("just started, this may repeat what was sent before a restart".to_owned());
+        }
+        Since::SavedState(block) => {
+            lines.push(format!("just started, this happened since block {block}"));
+        }
     }
     push_section(&mut lines, watched, now, &known, details);
     push_section(&mut lines, watched, now, &unknown, details);

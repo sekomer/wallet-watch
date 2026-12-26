@@ -243,6 +243,11 @@ impl Pool {
         }
     }
 
+    /// Known once an endpoint has answered.
+    pub fn chain_id(&self) -> Option<u64> {
+        self.chain_id
+    }
+
     /// The endpoint that worked last. Good for best-effort lookups.
     pub fn client<'a>(&'a self, round: Round<'a>) -> Client<'a> {
         round.client(&self.endpoints[self.current].url)

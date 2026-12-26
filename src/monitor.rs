@@ -9,10 +9,11 @@ use crate::config::Watched;
 use crate::enrich::{self, TokenInfo};
 use crate::log;
 use crate::pool::{Coverage, Pool, Round};
-use crate::report::{self, Details};
+use crate::report::{self, Details, Since};
 use crate::rpc::Transport;
+use crate::saved::{Saved, SavedAccount, StateDir, StateFile};
 use crate::telegram::{Message, Notifier, split};
-use crate::watch::{Kind, Movement, Snapshot, Transfer, diff};
+use crate::watch::{Account, Kind, Movement, Snapshot, Transfer, diff};
 
 /// No round may hold up the other networks for longer than this.
 const ROUND_BUDGET: Duration = Duration::from_secs(45);
@@ -20,6 +21,9 @@ const ROUND_BUDGET: Duration = Duration::from_secs(45);
 const ENRICH_BUDGET: Duration = Duration::from_secs(5);
 const OUTAGE: Duration = Duration::from_secs(600);
 const MAX_CACHED_TOKENS: usize = 256;
+/// How far back transfers are read after a stop, in look-backs: about six hours. It takes a few
+/// rounds. Coins and TOKENS have no such limit, since their balances are compared.
+const MAX_CATCH_UP: u64 = 72;
 
 /// Everything a network remembers between rounds.
 struct State {
@@ -44,6 +48,17 @@ pub struct Monitor {
     pool: Pool,
     start: Option<Start>,
     state: Option<State>,
+    /// Where the state is kept between runs, if it is.
+    file: Option<StateFile>,
+    /// The state came from the file, and no round has been compared with it yet.
+    resumed: bool,
+    /// Since when the transfers of a longer stop are being read.
+    catching_up: Option<Instant>,
+    /// Wallets, by index, that the last run did not watch. Transfers up to the block are older than
+    /// their watch and not reported.
+    joined: HashMap<usize, u64>,
+    /// The time of the last round.
+    now: Instant,
     /// The state to adopt once `outbox` is empty.
     next: Option<State>,
     outbox: VecDeque<Message>,
@@ -86,6 +101,11 @@ impl Monitor {
             pool,
             start: None,
             state: None,
+            file: None,
+            resumed: false,
+            catching_up: None,
+            joined: HashMap::new(),
+            now,
             next: None,
             outbox: VecDeque::new(),
             alarm: false,
@@ -95,12 +115,19 @@ impl Monitor {
         }
     }
 
+    /// Goes on from the state in this directory, and keeps it up to date.
+    pub fn keep_in(mut self, dir: &StateDir) -> Self {
+        self.file = Some(dir.file(&self.watched.network.name));
+        self
+    }
+
     /// Reads what happened since the last delivered round and queues messages about it. Does
     /// nothing while messages wait: the next read then starts from the last delivered state.
     pub fn poll(&mut self, transport: &dyn Transport, now: Instant) {
         if !self.delivered() {
             return;
         }
+        self.now = now;
         let round = Round {
             transport,
             now,
@@ -127,6 +154,117 @@ impl Monitor {
                 OUTAGE.as_secs() / 60
             ));
         }
+    }
+
+    /// Takes over the state an earlier run saved, if there is one that fits. However old it is, a
+    /// balance that differs from it has moved. `now` becomes a newer read if the first one came
+    /// from an endpoint that is stuck.
+    fn resume(&mut self, round: Round, now: &mut Snapshot) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let saved = match file.load() {
+            Ok(Some(saved)) => saved,
+            Ok(None) => return,
+            Err(problem) => return self.start_afresh(&problem),
+        };
+        if self.pool.chain_id() != Some(saved.chain_id) {
+            return self.start_afresh("it is of another chain");
+        }
+        let name = self.watched.network.name.clone();
+        let lookback = self.watched.network.lookback;
+        if now.block + lookback < saved.block {
+            let newer = self
+                .pool
+                .read_state(round, &self.watched, Some(saved.block));
+            let Ok(Some(newer)) = newer else {
+                return self.start_afresh("it is ahead of the chain");
+            };
+            *now = newer;
+        }
+
+        let mut new = self.watched.clone();
+        new.wallets
+            .retain(|wallet| !saved.accounts.contains_key(&wallet.address));
+        if new.wallets.len() == self.watched.wallets.len() {
+            return;
+        }
+        let mut scanned = saved.scanned;
+        let from = now.block.saturating_sub(lookback);
+        let mut earlier = None;
+        if !new.wallets.is_empty() {
+            scanned = scanned.min(from);
+            // tried once: the wallets that were watched before must not wait for this
+            earlier = self
+                .pool
+                .read_history(round, &new, from)
+                .unwrap_or_else(|problem| {
+                    self.notice(format!(
+                        "{name}: balances of new wallets from before the start unreadable, their \
+                         moves before block {} may be missing (last problem: {problem})",
+                        now.block
+                    ));
+                    None
+                });
+        }
+        let mut earlier = earlier.map(|snapshot| snapshot.accounts.into_iter());
+        let mut accounts = Vec::new();
+        for (index, wallet) in self.watched.wallets.iter().enumerate() {
+            accounts.push(match saved.accounts.get(&wallet.address) {
+                Some(known) => Account {
+                    block: saved.block,
+                    balance: known.balance,
+                    nonce: known.nonce,
+                    // a new token has nothing to compare with, but its transfers are read
+                    tokens: (self.watched.tokens.iter())
+                        .map(|token| known.tokens.get(&token.address).copied())
+                        .collect(),
+                },
+                None => {
+                    self.joined.insert(index, from);
+                    let earlier = earlier.as_mut().and_then(Iterator::next);
+                    earlier.unwrap_or_else(|| now.accounts[index].clone())
+                }
+            });
+        }
+
+        let oldest = now.block.saturating_sub(MAX_CATCH_UP * lookback);
+        if scanned < oldest {
+            self.not_checked(scanned, oldest, "the service was stopped for too long");
+            scanned = oldest;
+        }
+        self.catching_up = (scanned + lookback < now.block).then_some(round.now);
+        self.resumed = true;
+        self.state = Some(State {
+            snapshot: Snapshot {
+                block: saved.block,
+                accounts,
+            },
+            coverage: Coverage::starting_after(scanned),
+            reported: saved.reported,
+        });
+    }
+
+    /// Does without the saved state, as if none had been kept.
+    fn start_afresh(&mut self, problem: &str) {
+        if let Some(file) = &mut self.file {
+            file.replace();
+        }
+        self.notice(format!(
+            "{}: cannot use the saved state, {problem}. Moves made while the service was stopped \
+             may be missing",
+            self.watched.network.name
+        ));
+    }
+
+    /// Says which blocks are left out: those after `scanned`, up to `end`.
+    fn not_checked(&mut self, scanned: u64, end: u64, reason: &str) {
+        self.notice(format!(
+            "{}: token transfers in blocks {} to {end} were not checked, {reason}. Coin and TOKENS \
+             balances were",
+            self.watched.network.name,
+            scanned + 1
+        ));
     }
 
     /// What a watch that has just started compares with: older balances, and the block from which
@@ -165,8 +303,16 @@ impl Monitor {
         }
     }
 
-    fn process(&mut self, round: Round, now: Snapshot) {
+    fn process(&mut self, round: Round, mut now: Snapshot) {
         let name = self.watched.network.name.clone();
+        if self.state.is_none() && self.start.is_none() {
+            self.resume(round, &mut now);
+        }
+        // a quick restart can meet an endpoint that is a few blocks behind the saved state
+        if (self.state.as_ref()).is_some_and(|state| now.block <= state.snapshot.block) {
+            self.logs_health.last_good = round.now;
+            return;
+        }
         let (before, coverage, mut reported) = match &self.state {
             Some(state) => (
                 state.snapshot.clone(),
@@ -188,9 +334,9 @@ impl Monitor {
             Some(_) => coverage.overlap_start(self.watched.network.log_overlap(), lookback),
             None => coverage.scanned + 1,
         };
-        let logs = self
-            .pool
-            .read_logs(round, &self.watched.wallets, (from, now.block), coverage);
+        let mut logs =
+            self.pool
+                .read_logs(round, &self.watched.wallets, (from, now.block), coverage);
         match &logs.error {
             None => {
                 if self.logs_health.good(round.now) {
@@ -220,11 +366,20 @@ impl Monitor {
         let oldest = logs.coverage.oldest_open();
         reported.retain(|_, block| *block + lookback >= oldest);
 
-        let movements = diff(&self.watched, &before, &now, &transfers);
+        let mut movements = diff(&self.watched, &before, &now, &transfers);
+        movements.retain(|movement| {
+            let joined = self.joined.get(&movement.wallet);
+            let block = movement.transfer().map(|transfer| transfer.block);
+            block.is_none_or(|block| joined.is_none_or(|joined| block > *joined))
+        });
         if !movements.is_empty() {
-            let details = self.look_up(round, &before, &now, &movements);
-            let catching_up = self.state.is_none();
-            let message = report::movements(&self.watched, &now, &movements, &details, catching_up);
+            let details = self.look_up(round, &movements);
+            let since = match self.state {
+                None => Since::LookBack,
+                Some(_) if self.resumed => Since::SavedState(before.block),
+                Some(_) => Since::LastRound,
+            };
+            let message = report::movements(&self.watched, &now, &movements, &details, since);
             log!(
                 "{name}: {} movements up to block {}",
                 movements.len(),
@@ -234,6 +389,22 @@ impl Monitor {
             self.queue(message);
         }
 
+        if let Some(since) = self.catching_up {
+            let recent = now.block.saturating_sub(lookback);
+            let scanned = logs.coverage.scanned;
+            if scanned >= recent {
+                self.catching_up = None;
+            } else if let Some(error) = &logs.error
+                && round.now.saturating_duration_since(since) >= OUTAGE
+            {
+                // endpoints may no longer have logs that old, and new ones must not wait for them
+                self.not_checked(scanned, recent, &format!("no endpoint has them ({error})"));
+                logs.coverage = Coverage::starting_after(recent);
+                self.catching_up = None;
+            }
+        }
+
+        self.resumed = false;
         self.next = Some(State {
             snapshot: keep_known_balances(&before, now),
             coverage: logs.coverage,
@@ -242,13 +413,7 @@ impl Monitor {
         self.start = None;
     }
 
-    fn look_up(
-        &mut self,
-        round: Round,
-        before: &Snapshot,
-        now: &Snapshot,
-        movements: &[Movement],
-    ) -> Details {
+    fn look_up(&mut self, round: Round, movements: &[Movement]) -> Details {
         let client = self.pool.client(round).with_budget(ENRICH_BUDGET);
         let mut details = Details::default();
         for movement in movements {
@@ -258,8 +423,18 @@ impl Monitor {
                     after: new,
                 } => {
                     let wallet = self.watched.wallets[movement.wallet].address;
-                    let changes =
-                        enrich::find_changes(client, wallet, (before.block, old), (now.block, new));
+                    let first = (old.block, (old.balance, old.nonce));
+                    let last = (new.block, (new.balance, new.nonce));
+                    let mut changes = enrich::find_changes(client, wallet, first, last);
+                    // after a stop the endpoint may have only the newer part of the blocks
+                    let recent = new.block.saturating_sub(self.watched.network.lookback);
+                    if changes.is_empty()
+                        && self.resumed
+                        && old.block < recent
+                        && let Ok(state) = client.native(wallet, recent)
+                    {
+                        changes = enrich::find_changes(client, wallet, (recent, state), last);
+                    }
                     details.changes.insert(movement.wallet, changes);
                 }
                 Kind::Unknown { transfer, .. } => {
@@ -305,9 +480,37 @@ impl Monitor {
             self.outbox.pop_front();
         }
         if let Some(next) = self.next.take() {
+            self.save(&next);
             self.state = Some(next);
         }
         Ok(())
+    }
+
+    /// Only a delivered state is saved, so a crash repeats a message and its alarm instead of
+    /// losing them.
+    fn save(&mut self, state: &State) {
+        let (Some(file), Some(chain_id)) = (&mut self.file, self.pool.chain_id()) else {
+            return;
+        };
+        let wallets = self.watched.wallets.iter().zip(&state.snapshot.accounts);
+        let accounts = wallets.map(|(wallet, account)| {
+            let tokens = self.watched.tokens.iter().zip(&account.tokens);
+            let tokens = tokens.filter_map(|(token, balance)| Some((token.address, (*balance)?)));
+            let account = SavedAccount {
+                balance: account.balance,
+                nonce: account.nonce,
+                tokens: tokens.collect(),
+            };
+            (wallet.address, account)
+        });
+        let saved = Saved {
+            chain_id,
+            block: state.snapshot.block,
+            scanned: state.coverage.oldest_open().saturating_sub(1),
+            accounts: accounts.collect(),
+            reported: state.reported.clone(),
+        };
+        file.save(saved, self.now);
     }
 
     /// Whether a movement worth waking somebody for was found since the last call. It does not wait

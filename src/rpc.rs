@@ -317,6 +317,7 @@ impl Client<'_> {
                 let (balance, nonce) = parse_native(&native)?;
                 let tokens = replies[2..].iter().cloned().map(parse_token_balance);
                 Ok(Account {
+                    block,
                     balance,
                     nonce,
                     tokens: tokens.collect::<Result<_>>()?,

@@ -5,6 +5,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -14,9 +16,12 @@ use wallet_watch::config::{Config, Env, Watched};
 use wallet_watch::monitor::Monitor;
 use wallet_watch::networks::DEFAULT_LOOKBACK;
 use wallet_watch::rpc::{Call, Error, Result, TRANSFER_TOPIC, Transport};
+use wallet_watch::saved::StateDir;
 use wallet_watch::telegram::{Message, Notifier};
 
 pub const WALLET: Address = Address([0x11; 20]);
+/// Has nothing and never moves.
+pub const SECOND: Address = Address([0x22; 20]);
 pub const STRANGER: Address = Address([0x33; 20]);
 pub const USDT: Address = Address([0xaa; 20]);
 pub const SPAM: Address = Address([0xbb; 20]);
@@ -386,13 +391,18 @@ impl Inbox {
 }
 
 pub fn watched(urls: &[&str]) -> Watched {
+    let (watch, tokens) = (format!("test:{WALLET}=Main"), format!("test:{USDT}=USDT:6"));
+    watched_list(urls, &watch, &tokens)
+}
+
+pub fn watched_list(urls: &[&str], watch: &str, tokens: &str) -> Watched {
     let env = Env::new([
         (
             "NETWORK_TEST".to_owned(),
             format!("COIN|https://scan.example|{}", urls.join(",")),
         ),
-        ("WATCH".to_owned(), format!("test:{WALLET}=Main")),
-        ("TOKENS".to_owned(), format!("test:{USDT}=USDT:6")),
+        ("WATCH".to_owned(), watch.to_owned()),
+        ("TOKENS".to_owned(), tokens.to_owned()),
     ]);
     let mut watched = Config::from_env(&env).unwrap().watched.remove(0);
     watched.network.chain_id = Some(CHAIN_ID);
@@ -424,10 +434,41 @@ impl Setup {
         }
     }
 
+    /// Ends the run and starts another one, which keeps its state in `dir`.
+    pub fn restart(&mut self, watched: Watched, dir: &TempDir) {
+        self.monitor = Monitor::new(watched, self.now).keep_in(&StateDir::open(dir.0.clone()));
+    }
+
     /// Runs one round, a minute after the last one.
     pub fn round(&mut self) {
         self.now += Duration::from_secs(60);
         self.monitor.poll(&self.world, self.now);
         let _ = self.monitor.deliver(&self.inbox);
+    }
+}
+
+/// A directory of its own for each test.
+pub struct TempDir(pub PathBuf);
+
+impl TempDir {
+    pub fn new(name: &str) -> Self {
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    pub fn file(&self) -> PathBuf {
+        self.0.join("test.json")
+    }
+
+    pub fn read(&self) -> Value {
+        serde_json::from_slice(&fs::read(self.file()).unwrap()).unwrap()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
     }
 }

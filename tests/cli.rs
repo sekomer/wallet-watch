@@ -86,3 +86,29 @@ fn sigterm_ends_the_service_at_once_with_status_0() {
         .unwrap();
     assert_eq!(log.lines().count(), 1, "{log}");
 }
+
+#[test]
+fn a_state_directory_that_is_missing_is_warned_about_and_does_not_stop_the_start() {
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let network = format!(
+        "ETH|https://scan.example|http://{}",
+        silent.local_addr().unwrap()
+    );
+    let env = [
+        ("NETWORK_TEST", network.as_str()),
+        ("WATCH", WATCH),
+        ("TELEGRAM_TOKEN", "1:not-a-real-token"),
+        ("TELEGRAM_CHAT_ID", "1"),
+        ("STATE_DIR", "/nowhere/secret-path"),
+    ];
+    let mut child = binary(&[], &env).stderr(Stdio::piped()).spawn().unwrap();
+    let (_connection, _) = silent.accept().unwrap();
+    child.kill().unwrap();
+    let output = child.wait_with_output().unwrap();
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        log.starts_with("warning: saved state: NOT working, No such file"),
+        "{log}"
+    );
+    assert!(!log.contains("secret-path"));
+}

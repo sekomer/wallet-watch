@@ -4,7 +4,7 @@
 use crate::address::Address;
 use crate::amount::{U256, first_word};
 use crate::rpc::{Client, Result};
-use crate::watch::{Account, Direction};
+use crate::watch::Direction;
 
 /// How many separate balance changes of one wallet are looked up per round.
 const MAX_CHANGES: usize = 3;
@@ -35,17 +35,17 @@ pub struct TokenInfo {
     pub decimals: Option<u8>,
 }
 
+/// A native balance and a nonce.
+type State = (U256, u64);
+
 /// Finds the blocks, and in them the transactions, that changed a wallet between two blocks.
 /// Returns what it found before the first failure.
 pub fn find_changes(
     client: Client,
     wallet: Address,
-    (first, before): (u64, &Account),
-    (last, after): (u64, &Account),
+    (mut block, mut state): (u64, State),
+    (last, after): (u64, State),
 ) -> Vec<Change> {
-    let after = (after.balance, after.nonce);
-    let mut state = (before.balance, before.nonce);
-    let mut block = first;
     let mut changes = Vec::new();
     while state != after && changes.len() < MAX_CHANGES {
         let Ok(next) = next_change(client, wallet, (block, state), (last, after)) else {
@@ -62,8 +62,6 @@ pub fn find_changes(
     }
     changes
 }
-
-type State = (U256, u64);
 
 /// Binary search for a block whose state differs from the one before it.
 fn next_change(

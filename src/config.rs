@@ -3,6 +3,7 @@
 //! Error texts never quote a value: an RPC URL may hold an API key, and the Telegram token may have
 //! been pasted into the wrong setting. They name the setting and the position of the entry.
 
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::address::Address;
@@ -16,6 +17,8 @@ const KEY_LENGTH: usize = 20;
 
 pub struct Config {
     pub poll: Duration,
+    /// Where the last seen values are kept between runs. `None` keeps them in memory only.
+    pub state_dir: Option<PathBuf>,
     pub watched: Vec<Watched>,
 }
 
@@ -176,6 +179,7 @@ impl Config {
         }
         Ok(Self {
             poll: poll_interval(env)?,
+            state_dir: env.get("STATE_DIR").map(PathBuf::from),
             watched,
         })
     }
