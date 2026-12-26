@@ -32,6 +32,20 @@ fn check(network: &str) {
             client.accounts(&watched.wallets, &watched.tokens, head - 3)
         });
         println!("{url}: {read:?}");
+        if let Ok((_, head)) = client.chain_and_head() {
+            let block = head - watched.network.lookback;
+            let earlier = client.accounts(&watched.wallets, &watched.tokens, block);
+            println!("  look-back: {:?}", earlier.map(drop));
+            let known = client.sample_transfer(head - 3).ok().flatten();
+            let found = known.map(|known| client.finds(&known));
+            println!("  finds a transfer that exists: {found:?}");
+            if found == Some(Ok(false)) {
+                broken.push(format!("{url}: hides its logs"));
+            }
+            let first = head - watched.network.log_overlap();
+            let logs = client.transfers(&watched.wallets, first, head - 3);
+            println!("  logs of half the look-back: {:?}", logs.map(drop));
+        }
         // being throttled is normal on a free endpoint and says nothing about this code
         if let Err(error) = read
             && error != Error::Http(429)
@@ -50,14 +64,38 @@ fn check(network: &str) {
 
 #[test]
 #[ignore = "uses the internet"]
-fn ethereum() {
-    check("ethereum");
+fn arbitrum() {
+    check("arbitrum");
 }
 
 #[test]
 #[ignore = "uses the internet"]
-fn sei() {
-    check("sei");
+fn avalanche() {
+    check("avalanche");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn base() {
+    check("base");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn bnb() {
+    check("bnb");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn dymension() {
+    check("dymension");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn ethereum() {
+    check("ethereum");
 }
 
 #[test]
@@ -68,6 +106,18 @@ fn megaeth() {
 
 #[test]
 #[ignore = "uses the internet"]
-fn dymension() {
-    check("dymension");
+fn optimism() {
+    check("optimism");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn polygon() {
+    check("polygon");
+}
+
+#[test]
+#[ignore = "uses the internet"]
+fn sei() {
+    check("sei");
 }

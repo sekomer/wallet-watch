@@ -9,6 +9,7 @@ use wallet_watch::config::{BarkSettings, Config, Env, TelegramSettings};
 use wallet_watch::log;
 use wallet_watch::monitor::Monitor;
 use wallet_watch::rpc::Http;
+use wallet_watch::saved::StateDir;
 use wallet_watch::telegram::{API, Message, Notifier, Telegram, split};
 
 /// The first wait before unsent messages are tried again. It doubles within a round.
@@ -31,7 +32,7 @@ fn main() -> ExitCode {
 
 /// Runs until a signal ends it. Only bad settings make it return.
 fn run() -> Result<ExitCode, String> {
-    // Nothing is kept on disk, so leaving at once with status 0 is a clean exit.
+    // State files are replaced in one step, so leaving at once with status 0 is a clean exit.
     for signal in [signal_hook::consts::SIGTERM, signal_hook::consts::SIGINT] {
         signal_hook::flag::register_conditional_shutdown(
             signal,
@@ -46,7 +47,15 @@ fn run() -> Result<ExitCode, String> {
     let barks = BarkSettings::from_env(&env).into_iter();
     let mut phones = Phones::new(barks.map(|phone| Bark::new(bark::API, phone)).collect());
     let transport = Http::new();
+    let state_dir = config.state_dir.clone().map(StateDir::open);
+    if let Some(dir) = state_dir.as_ref().filter(|dir| !dir.is_working()) {
+        log!("warning: {}", dir.describe());
+    }
     let mut monitors = monitors(&config);
+    if let Some(dir) = &state_dir {
+        let keep = |monitor: Monitor| monitor.keep_in(dir);
+        monitors = monitors.into_iter().map(keep).collect();
+    }
     let mut start: Option<Vec<String>> = None;
     log!(
         "started: {} networks, a round every {:?}",
@@ -67,7 +76,11 @@ fn run() -> Result<ExitCode, String> {
                 deliver(monitor, &telegram);
             }
         }
-        let start = start.get_or_insert_with(|| start_message(&monitors, &phones.check()));
+        let start = start.get_or_insert_with(|| {
+            let mut status = phones.check();
+            status.extend(state_dir.as_ref().map(StateDir::describe));
+            start_message(&monitors, &status)
+        });
         let mut pause = RESEND_PAUSE;
         loop {
             send_start(start, &telegram);
@@ -104,11 +117,11 @@ fn deliver(monitor: &mut Monitor, telegram: &Telegram) {
     }
 }
 
-fn start_message(monitors: &[Monitor], phones: &[String]) -> Vec<String> {
+fn start_message(monitors: &[Monitor], status: &[String]) -> Vec<String> {
     let balances: Vec<String> = monitors.iter().map(Monitor::balances).collect();
-    let phones: String = phones.iter().map(|line| format!("\n{line}")).collect();
+    let status: String = status.iter().map(|line| format!("\n{line}")).collect();
     split(&format!(
-        "wallet-watch started{phones}\n\n{}",
+        "wallet-watch started{status}\n\n{}",
         balances.join("\n\n")
     ))
 }
@@ -152,7 +165,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_start_message_has_a_line_for_each_phone() {
+    fn the_start_message_has_a_line_for_each_phone_and_for_saved_state() {
         let watch = "sei:0x1111111111111111111111111111111111111111".to_owned();
         let config = Config::from_env(&Env::new([("WATCH".to_owned(), watch)])).unwrap();
         let monitors = monitors(&config);
@@ -161,11 +174,11 @@ mod tests {
             start_message(&monitors, &[]),
             [format!("wallet-watch started\n\n{balances}")]
         );
-        let phones = ["phone one", "phone two"].map(str::to_owned);
+        let status = ["phone one", "saved state: on"].map(str::to_owned);
         assert_eq!(
-            start_message(&monitors, &phones),
+            start_message(&monitors, &status),
             [format!(
-                "wallet-watch started\nphone one\nphone two\n\n{balances}"
+                "wallet-watch started\nphone one\nsaved state: on\n\n{balances}"
             )]
         );
     }

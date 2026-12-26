@@ -10,6 +10,7 @@ use crate::config::Watched;
 /// What a wallet looked like at one block.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Account {
+    pub block: u64,
     pub balance: U256,
     pub nonce: u64,
     /// In the order of the configured tokens; `None` when the token gave no balance.
@@ -87,6 +88,15 @@ pub enum Kind {
     },
 }
 
+impl Movement {
+    pub fn transfer(&self) -> Option<&Transfer> {
+        match &self.kind {
+            Kind::Token { transfer, .. } | Kind::Unknown { transfer, .. } => Some(transfer),
+            Kind::Native { .. } | Kind::TokenBalance { .. } => None,
+        }
+    }
+}
+
 /// The change between two amounts, or `None` when they are equal.
 pub fn change(before: U256, after: U256) -> Option<(Direction, U256)> {
     match before.cmp(&after) {
@@ -135,7 +145,7 @@ pub fn diff(
                 });
                 continue;
             };
-            let late = transfer.block <= before.block;
+            let late = transfer.block <= old.block;
             if let Quantity::Amount(amount) = transfer.quantity
                 && !late
                 && transfer.from != transfer.to
@@ -203,6 +213,7 @@ mod tests {
 
     fn account(balance: u64, nonce: u64, token: u64) -> Account {
         Account {
+            block: 0,
             balance: U256::from(balance),
             nonce,
             tokens: vec![Some(U256::from(token))],
@@ -211,9 +222,10 @@ mod tests {
 
     /// Wallet B never changes.
     fn snapshot(block: u64, a: Account) -> Snapshot {
+        let accounts = [a, account(5, 0, 50)];
         Snapshot {
             block,
-            accounts: vec![a, account(5, 0, 50)],
+            accounts: accounts.map(|a| Account { block, ..a }).to_vec(),
         }
     }
 

@@ -243,6 +243,11 @@ impl Pool {
         }
     }
 
+    /// Known once an endpoint has answered.
+    pub fn chain_id(&self) -> Option<u64> {
+        self.chain_id
+    }
+
     /// The endpoint that worked last. Good for best-effort lookups.
     pub fn client<'a>(&'a self, round: Round<'a>) -> Client<'a> {
         round.client(&self.endpoints[self.current].url)
@@ -405,6 +410,15 @@ impl Pool {
             transfers,
             coverage,
             error: last_error,
+        }
+    }
+
+    /// Asks all endpoints for logs again, with wide queries: they failed at blocks that are given up.
+    pub fn forget_log_failures(&mut self) {
+        for endpoint in &mut self.endpoints {
+            endpoint.logs_retry_at = endpoint.retry_at;
+            endpoint.log_range = MAX_LOG_RANGE;
+            endpoint.recheck_range = MAX_LOG_RANGE;
         }
     }
 
