@@ -1,6 +1,7 @@
 //! Watches EVM wallets over public RPC endpoints and reports every movement to Telegram.
 
 pub mod address;
+pub mod alarm;
 pub mod amount;
 pub mod bark;
 pub mod config;

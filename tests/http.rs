@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wallet_watch::address::Address;
+use wallet_watch::alarm::Phone;
 use wallet_watch::bark::Bark;
 use wallet_watch::config::{BarkSettings, Env, TelegramSettings};
 use wallet_watch::rpc::{Call, Client, Error, Http, Result, Transport};
@@ -377,4 +378,46 @@ fn bark_errors_are_one_line_and_never_show_the_key() {
         assert!(error.starts_with("Bark is unreachable: "), "{error}");
         assert!(!error.contains(KEY), "{error}");
     }
+}
+
+#[test]
+fn the_start_line_tells_whether_the_key_was_accepted() {
+    let (url, _requests) = serve(vec![accepted()]);
+    assert_eq!(Phone::new(bark(&url)).check(), "phone alarm: connected");
+    let (url, _requests) = serve(vec![unknown_key()]);
+    assert_eq!(
+        Phone::new(bark(&url)).check(),
+        "phone alarm: NOT working, \
+         Bark refused the push: 400 failed to get device token:[<key>] not found"
+    );
+}
+
+#[test]
+fn the_phone_rings_during_a_rest_only_if_the_round_has_room_for_it() {
+    let (url, requests) = serve(vec![accepted(), accepted()]);
+    let mut phone = Phone::new(bark(&url));
+    let rest = Duration::from_millis(50);
+    phone.rest(rest, Duration::from_secs(60));
+    phone.raise();
+    phone.rest(rest, Duration::from_secs(5));
+    assert!(requests.try_recv().is_err());
+
+    let started = Instant::now();
+    phone.rest(rest, Duration::from_secs(60));
+    assert!(started.elapsed() >= rest);
+    phone.ring_if_due();
+    assert_eq!(requests.try_iter().count(), 1);
+}
+
+#[test]
+fn a_failed_ring_is_not_repeated_at_once() {
+    let (url, requests) = serve(vec![(502, String::new()), accepted()]);
+    let mut phone = Phone::new(bark(&url));
+    phone.raise();
+    for _ in 0..3 {
+        phone.ring_if_due();
+        phone.raise();
+        phone.rest(Duration::from_millis(5), Duration::from_secs(60));
+    }
+    assert_eq!(requests.try_iter().count(), 1);
 }
