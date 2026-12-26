@@ -11,6 +11,8 @@ use crate::networks::{self, DEFAULT_LOOKBACK, Network};
 const DEFAULT_POLL_SECONDS: u64 = 60;
 const MIN_POLL_SECONDS: u64 = 10;
 const NETWORK_PREFIX: &str = "NETWORK_";
+/// The shortest text without a space that may be a pasted key and not somebody's name.
+const KEY_LENGTH: usize = 20;
 
 pub struct Config {
     pub poll: Duration,
@@ -45,9 +47,11 @@ pub struct TelegramSettings {
     pub chat_id: String,
 }
 
-/// Deliberately not `Debug`: whoever has the key can ring the phone.
+/// One phone. Deliberately not `Debug`: whoever has the key can ring it.
 pub struct BarkSettings {
     pub token: String,
+    /// Tells the phones apart in messages. A single phone needs none.
+    pub name: Option<String>,
 }
 
 /// The process environment, or a list of pairs in tests.
@@ -96,11 +100,31 @@ impl TelegramSettings {
 }
 
 impl BarkSettings {
-    /// `None` turns the phone alarm off. The key is not judged here: a wrong one must not stop the
-    /// watch.
-    pub fn from_env(env: &Env) -> Option<Self> {
-        let token = env.get("BARK_TOKEN")?.to_owned();
-        Some(Self { token })
+    /// The phones to ring; none turns the phone alarm off. The keys are not judged here: a wrong
+    /// one must not stop the watch.
+    pub fn from_env(env: &Env) -> Vec<Self> {
+        let mut phones: Vec<Self> = Vec::new();
+        for entry in entries(env.get("BARK_TOKEN").unwrap_or_default()) {
+            let (token, label) = split_label(entry);
+            if token.is_empty() || phones.iter().any(|phone| phone.token == token) {
+                continue;
+            }
+            // `Label=key` is an easy mistake, and names are shown
+            let is_name = |label: &&str| {
+                label.contains(char::is_whitespace) || label.chars().count() < KEY_LENGTH
+            };
+            phones.push(Self {
+                token: token.to_owned(),
+                name: label.filter(is_name).map(str::to_owned),
+            });
+        }
+        if phones.len() > 1 {
+            for (index, phone) in phones.iter_mut().enumerate() {
+                let name = &mut phone.name;
+                name.get_or_insert_with(|| format!("phone {}", index + 1));
+            }
+        }
+        phones
     }
 }
 
@@ -233,16 +257,24 @@ fn places<'a>(setting: &str, list: &'a str) -> impl Iterator<Item = (String, &'a
         .map(move |(index, entry)| (format!("{setting} entry {}", index + 1), entry))
 }
 
+/// Splits `target[=label]`. An empty label counts as none.
+fn split_label(entry: &str) -> (&str, Option<&str>) {
+    match entry.split_once('=') {
+        Some((target, label)) => (
+            target.trim(),
+            Some(label.trim()).filter(|label| !label.is_empty()),
+        ),
+        None => (entry, None),
+    }
+}
+
 /// Splits `network:0xaddress[=rest]` and finds its network.
 fn parse_entry<'a, 'w>(
     place: &str,
     entry: &'a str,
     watched: &'w mut [Watched],
 ) -> Result<(&'w mut Watched, Address, Option<&'a str>), String> {
-    let (target, rest) = match entry.split_once('=') {
-        Some((target, rest)) => (target, Some(rest.trim()).filter(|rest| !rest.is_empty())),
-        None => (entry, None),
-    };
+    let (target, rest) = split_label(entry);
     let (name, address) = target
         .split_once(':')
         .ok_or_else(|| format!("{place} must start with network:0xaddress"))?;
@@ -422,11 +454,53 @@ mod tests {
         );
     }
 
+    /// The (key, name) of each phone.
+    fn phones(value: &str) -> Vec<(String, Option<String>)> {
+        BarkSettings::from_env(&env(&[("BARK_TOKEN", value)]))
+            .into_iter()
+            .map(|phone| (phone.token, phone.name))
+            .collect()
+    }
+
+    fn named(key: &str, name: &str) -> (String, Option<String>) {
+        (key.to_owned(), Some(name.to_owned()))
+    }
+
     #[test]
     fn the_phone_alarm_is_off_without_a_key() {
-        let token = |vars: &[(&str, &str)]| Some(BarkSettings::from_env(&env(vars))?.token);
-        assert_eq!(token(&[]), None);
-        assert_eq!(token(&[("BARK_TOKEN", " \n")]), None);
-        assert_eq!(token(&[("BARK_TOKEN", " key\n")]).unwrap(), "key");
+        assert!(BarkSettings::from_env(&env(&[])).is_empty());
+        for value in ["", " \n", " , \n,", "=Alice", " = "] {
+            assert_eq!(phones(value), [], "{value:?}");
+        }
+    }
+
+    #[test]
+    fn a_single_phone_needs_no_name() {
+        for value in ["key", " key\n", "key,", "key=", "key,key", "=Alice,key"] {
+            assert_eq!(phones(value), [("key".to_owned(), None)], "{value:?}");
+        }
+        assert_eq!(phones("key=Alice"), [named("key", "Alice")]);
+    }
+
+    #[test]
+    fn several_phones_are_told_apart_by_label_or_place() {
+        assert_eq!(
+            phones("one = Alice , two\nthree=Bob's phone,\none=Again"),
+            [
+                named("one", "Alice"),
+                named("two", "phone 2"),
+                named("three", "Bob's phone"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_in_the_place_of_a_label_is_not_shown() {
+        let secret = "not-a-real-key-of-a-phone";
+        assert_eq!(
+            phones(&format!("Alice={secret},Bob={secret}")),
+            [named("Alice", "phone 1"), named("Bob", "phone 2")]
+        );
+        assert_eq!(phones(&format!("Alice={secret}"))[0].1, None);
     }
 }

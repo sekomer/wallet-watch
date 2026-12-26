@@ -1,8 +1,9 @@
-//! Pushes to one phone through the Bark app, loud enough to wake its owner.
+//! Pushes to phones through the Bark app, loud enough to wake their owners.
 //!
 //! The device key is all it takes to ring the phone, and the server may quote it, so it is cut out
 //! of every error. What moved is left to Telegram: a push never says it.
 
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -11,7 +12,7 @@ use crate::config::BarkSettings;
 use crate::rpc::{clean, http_agent};
 
 pub const API: &str = "https://api.day.app";
-/// The longest that one push may hold up the watch.
+/// The longest that one push, or several at once, may hold up the watch.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Bark {
@@ -27,6 +28,10 @@ impl Bark {
             api: api.to_owned(),
             settings,
         }
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        self.settings.name.as_deref()
     }
 
     /// Rings for 30 seconds, also when the phone is muted.
@@ -83,4 +88,32 @@ impl Bark {
     fn redact(&self, text: &str) -> String {
         clean(&text.replace(&self.settings.token, "<key>"))
     }
+}
+
+/// Pushes to all phones at the same time, so that a hanging server costs one timeout and not one
+/// for each phone. The results are in the order of the phones.
+pub fn at_once(phones: &[&Bark], push: fn(&Bark) -> Result<(), String>) -> Vec<Result<(), String>> {
+    let Some((first, others)) = phones.split_first() else {
+        return Vec::new();
+    };
+    thread::scope(|scope| {
+        let others: Vec<_> = others
+            .iter()
+            .map(|bark| {
+                // unlike `scope.spawn` this does not panic when the system has no thread left
+                let thread = thread::Builder::new().spawn_scoped(scope, || push(bark));
+                (bark, thread)
+            })
+            .collect();
+        let mut results = vec![push(first)];
+        results.extend(others.into_iter().map(|(bark, thread)| {
+            match thread {
+                Ok(thread) => thread
+                    .join()
+                    .unwrap_or_else(|_| Err("the push broke off".to_owned())),
+                Err(_) => push(bark),
+            }
+        }));
+        results
+    })
 }

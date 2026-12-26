@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use wallet_watch::address::Address;
-use wallet_watch::alarm::Phone;
+use wallet_watch::alarm::Phones;
 use wallet_watch::bark::Bark;
 use wallet_watch::config::{BarkSettings, Env, TelegramSettings};
 use wallet_watch::rpc::{Call, Client, Error, Http, Result, Transport};
@@ -307,9 +307,17 @@ fn telegram_errors_never_show_the_token() {
     }
 }
 
+/// The phones of a `BARK_TOKEN`, each with a server of its own.
+fn barks(setting: &str, urls: &[&str]) -> Vec<Bark> {
+    let env = Env::new([("BARK_TOKEN".to_owned(), setting.to_owned())]);
+    let settings = BarkSettings::from_env(&env);
+    assert_eq!(settings.len(), urls.len());
+    let phones = urls.iter().zip(settings);
+    phones.map(|(url, phone)| Bark::new(url, phone)).collect()
+}
+
 fn bark(url: &str) -> Bark {
-    let env = Env::new([("BARK_TOKEN".to_owned(), KEY.to_owned())]);
-    Bark::new(url, BarkSettings::from_env(&env).unwrap())
+    barks(KEY, &[url]).remove(0)
 }
 
 fn accepted() -> (u16, String) {
@@ -383,41 +391,142 @@ fn bark_errors_are_one_line_and_never_show_the_key() {
 #[test]
 fn the_start_line_tells_whether_the_key_was_accepted() {
     let (url, _requests) = serve(vec![accepted()]);
-    assert_eq!(Phone::new(bark(&url)).check(), "phone alarm: connected");
+    let phone = Phones::new(vec![bark(&url)]);
+    assert_eq!(phone.check(), ["phone alarm: connected"]);
     let (url, _requests) = serve(vec![unknown_key()]);
     assert_eq!(
-        Phone::new(bark(&url)).check(),
-        "phone alarm: NOT working, \
-         Bark refused the push: 400 failed to get device token:[<key>] not found"
+        Phones::new(vec![bark(&url)]).check(),
+        ["phone alarm: NOT working, \
+          Bark refused the push: 400 failed to get device token:[<key>] not found"]
     );
 }
 
 #[test]
 fn the_phone_rings_during_a_rest_only_if_the_round_has_room_for_it() {
     let (url, requests) = serve(vec![accepted(), accepted()]);
-    let mut phone = Phone::new(bark(&url));
+    let mut phone = Phones::new(vec![bark(&url)]);
     let rest = Duration::from_millis(50);
     phone.rest(rest, Duration::from_secs(60));
-    phone.raise();
+    phone.raise(Instant::now());
     phone.rest(rest, Duration::from_secs(5));
     assert!(requests.try_recv().is_err());
 
     let started = Instant::now();
     phone.rest(rest, Duration::from_secs(60));
     assert!(started.elapsed() >= rest);
-    phone.ring_if_due();
+    phone.ring_if_due(Instant::now());
     assert_eq!(requests.try_iter().count(), 1);
 }
 
 #[test]
 fn a_failed_ring_is_not_repeated_at_once() {
     let (url, requests) = serve(vec![(502, String::new()), accepted()]);
-    let mut phone = Phone::new(bark(&url));
-    phone.raise();
+    let mut phone = Phones::new(vec![bark(&url)]);
+    phone.raise(Instant::now());
     for _ in 0..3 {
-        phone.ring_if_due();
-        phone.raise();
+        phone.ring_if_due(Instant::now());
+        phone.raise(Instant::now());
         phone.rest(Duration::from_millis(5), Duration::from_secs(60));
     }
     assert_eq!(requests.try_iter().count(), 1);
+}
+
+/// Answers nobody before `count` requests are in, and then accepts them all.
+fn serve_together(count: usize) -> (String, Receiver<Value>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, requests) = channel();
+    thread::spawn(move || {
+        let mut waiting = Vec::new();
+        for _ in 0..count {
+            let (mut stream, _) = listener.accept().unwrap();
+            sender.send(read_request(&mut stream).1).unwrap();
+            waiting.push(stream);
+        }
+        let (_, body) = accepted();
+        let length = body.len();
+        for mut stream in waiting {
+            write!(
+                stream,
+                "HTTP/1.1 200 X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}"
+            )
+            .unwrap();
+        }
+    });
+    (url, requests)
+}
+
+fn keys(requests: &Receiver<Value>) -> Vec<String> {
+    let mut keys: Vec<_> = requests
+        .try_iter()
+        .map(|body| body["device_key"].as_str().unwrap().to_owned())
+        .collect();
+    keys.sort();
+    keys
+}
+
+#[test]
+fn phones_are_pushed_at_the_same_time_each_with_its_own_key() {
+    // one after the other, the first push would wait here for its timeout and fail
+    let setting = "key-a=Alice,key-b,key-c=Bob";
+    let (url, requests) = serve_together(3);
+    let phones = Phones::new(barks(setting, &[url.as_str(); 3]));
+    assert_eq!(
+        phones.check(),
+        [
+            "phone alarm (Alice): connected",
+            "phone alarm (phone 2): connected",
+            "phone alarm (Bob): connected",
+        ]
+    );
+    assert_eq!(keys(&requests), ["key-a", "key-b", "key-c"]);
+
+    let (url, requests) = serve_together(3);
+    let mut phones = Phones::new(barks(setting, &[url.as_str(); 3]));
+    let start = Instant::now();
+    phones.raise(start);
+    phones.ring_if_due(start);
+    assert_eq!(keys(&requests), ["key-a", "key-b", "key-c"]);
+    phones.ring_if_due(start + Duration::from_secs(25));
+    assert_eq!(keys(&requests).len(), 0, "all three were accepted");
+}
+
+#[test]
+fn a_start_line_names_the_phone_that_does_not_work() {
+    let (good, _requests) = serve(vec![accepted()]);
+    let (bad, _requests) = serve(vec![unknown_key()]);
+    assert_eq!(
+        Phones::new(barks(&format!("other,{KEY}=Bob"), &[&good, &bad])).check(),
+        [
+            "phone alarm (phone 1): connected",
+            "phone alarm (Bob): NOT working, \
+             Bark refused the push: 400 failed to get device token:[<key>] not found",
+        ]
+    );
+}
+
+#[test]
+fn a_phone_that_did_not_ring_is_tried_again_alone() {
+    let (good, rings) = serve(vec![accepted(), accepted()]);
+    let (bad, tries) = serve(vec![(502, String::new()), accepted()]);
+    let mut phones = Phones::new(barks("one=Alice,two=Bob", &[&good, &bad]));
+    let start = Instant::now();
+    phones.raise(start);
+    // the seconds after the movement, and who is pushed then
+    for (at, expected) in [(0, (1, 1)), (10, (0, 0)), (25, (0, 1)), (45, (1, 0))] {
+        phones.ring_if_due(start + Duration::from_secs(at));
+        let pushed = (rings.try_iter().count(), tries.try_iter().count());
+        assert_eq!(pushed, expected, "after {at} seconds");
+    }
+}
+
+#[test]
+fn without_a_phone_a_rest_is_only_a_sleep() {
+    let mut phones = Phones::new(Vec::new());
+    assert_eq!(phones.check().len(), 0);
+    phones.raise(Instant::now());
+    phones.ring_if_due(Instant::now());
+    let (started, rest) = (Instant::now(), Duration::from_millis(20));
+    phones.rest(rest, Duration::from_secs(60));
+    assert!(started.elapsed() >= rest);
 }
