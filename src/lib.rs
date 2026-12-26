@@ -2,6 +2,7 @@
 
 pub mod address;
 pub mod amount;
+pub mod bark;
 pub mod config;
 pub mod enrich;
 pub mod monitor;

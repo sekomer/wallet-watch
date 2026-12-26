@@ -216,7 +216,7 @@ fn throttled(result: Result<Value>) -> Result<Result<Value>> {
 }
 
 /// Makes remote text safe for one log or message line.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).take(200).collect()
 }
 

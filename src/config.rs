@@ -45,6 +45,11 @@ pub struct TelegramSettings {
     pub chat_id: String,
 }
 
+/// Deliberately not `Debug`: whoever has the key can ring the phone.
+pub struct BarkSettings {
+    pub token: String,
+}
+
 /// The process environment, or a list of pairs in tests.
 pub struct Env(Vec<(String, String)>);
 
@@ -87,6 +92,15 @@ impl TelegramSettings {
             token: token.to_owned(),
             chat_id: chat_id.to_owned(),
         })
+    }
+}
+
+impl BarkSettings {
+    /// `None` turns the phone alarm off. The key is not judged here: a wrong one must not stop the
+    /// watch.
+    pub fn from_env(env: &Env) -> Option<Self> {
+        let token = env.get("BARK_TOKEN")?.to_owned();
+        Some(Self { token })
     }
 }
 
@@ -406,5 +420,13 @@ mod tests {
                 .unwrap()
                 .contains("TELEGRAM_CHAT_ID")
         );
+    }
+
+    #[test]
+    fn the_phone_alarm_is_off_without_a_key() {
+        let token = |vars: &[(&str, &str)]| Some(BarkSettings::from_env(&env(vars))?.token);
+        assert_eq!(token(&[]), None);
+        assert_eq!(token(&[("BARK_TOKEN", " \n")]), None);
+        assert_eq!(token(&[("BARK_TOKEN", " key\n")]).unwrap(), "key");
     }
 }
