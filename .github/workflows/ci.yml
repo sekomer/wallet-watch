@@ -18,7 +18,64 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
+      - name: Require regression test changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          python3 - <<'PY'
+          import difflib
+          import os
+          import re
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args]).decode()
+
+          head = os.environ["HEAD_SHA"]
+          base = git("merge-base", os.environ["BASE_SHA"], head).strip()
+          paths = git("diff", "--name-only", "--no-renames", "-z", base, head).split("\0")
+
+          def contents(ref, path):
+              result = subprocess.run(
+                  ["git", "show", f"{ref}:{path}"], capture_output=True, text=True
+              )
+              return result.stdout if result.returncode == 0 else ""
+
+          def split_test_module(text):
+              # Repository convention: inline test modules follow production code.
+              marker = re.search(r"(?m)^#\[cfg\(test\)\]\s*\nmod tests\s*\{", text)
+              return (text[:marker.start()], text[marker.start():]) if marker else (text, "")
+
+          def test_changed(old, new):
+              # Require additions/modifications, not only deletions or blank/comment lines.
+              for line in difflib.unified_diff(old.splitlines(), new.splitlines(), n=0):
+                  if line.startswith("+") and not line.startswith("+++"):
+                      added = line[1:].strip()
+                      if added and added not in {"{", "}"} and not added.startswith("//"):
+                          return True
+              return False
+
+          runtime_changed = False
+          tests_changed = False
+          for path in paths:
+              if not path.endswith(".rs"):
+                  continue
+              old, new = contents(base, path), contents(head, path)
+              if path.startswith("src/"):
+                  old_runtime, old_tests = split_test_module(old)
+                  new_runtime, new_tests = split_test_module(new)
+                  runtime_changed |= old_runtime != new_runtime
+                  tests_changed |= test_changed(old_tests, new_tests)
+              elif path.startswith("tests/"):
+                  tests_changed |= test_changed(old, new)
+
+          if runtime_changed and not tests_changed:
+              raise SystemExit("Rust runtime changes require new or updated regression tests.")
+          PY
       # the version comes from rust-toolchain.toml
       - run: rustup toolchain install --no-self-update --component rustfmt,clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
