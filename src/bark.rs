@@ -34,14 +34,14 @@ impl Bark {
         self.settings.name.as_deref()
     }
 
-    /// Rings for 30 seconds, also when the phone is muted.
+    /// Rings for 30 seconds at full volume, also when the phone is muted.
     pub fn ring(&self) -> Result<(), String> {
         self.push(json!({
             "device_key": self.settings.token,
             "title": "wallet-watch",
             "body": "A watched wallet moved. Details are in Telegram.",
             "level": "critical",
-            "volume": 5,
+            "volume": 10,
             "call": "1",
             "sound": "alarm",
         }))
