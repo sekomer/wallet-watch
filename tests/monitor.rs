@@ -86,9 +86,7 @@ fn a_tip_movement_that_disappears_before_the_margin_does_not_ring() {
 #[test]
 fn a_removed_token_log_is_not_reported() {
     let mut setup = started(&[A]);
-    setup
-        .world
-        .transfer(1002, 1, SPAM, STRANGER, WALLET, 12345);
+    setup.world.transfer(1002, 1, SPAM, STRANGER, WALLET, 12345);
     setup.world.chain.borrow_mut().logs[0].1["removed"] = serde_json::json!(true);
     setup.world.mine(5);
     setup.round();
