@@ -352,6 +352,15 @@ mod tests {
     }
 
     #[test]
+    fn accepts_an_explicit_poll_interval_in_seconds() {
+        let watch = format!("ethereum:{ONE}");
+        for (value, seconds) in [("10", 10), ("30", 30), ("60", 60)] {
+            let config = config(&[("WATCH", &watch), ("POLL_SECONDS", value)]).unwrap();
+            assert_eq!(config.poll, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
     fn adds_and_replaces_networks() {
         let config = config(&[
             (
