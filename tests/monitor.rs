@@ -276,6 +276,7 @@ fn unknown_tokens_and_warnings_do_not_raise_the_alarm() {
     setup.world.mine(5);
     setup.round();
     assert!(setup.inbox.one().silent);
+    assert!(!setup.monitor.take_alarm());
     let down = Faults {
         down: true,
         ..Faults::default()
@@ -283,6 +284,7 @@ fn unknown_tokens_and_warnings_do_not_raise_the_alarm() {
     setup.world.set(A, down);
     for _ in 0..15 {
         setup.round();
+        assert!(!setup.monitor.take_alarm());
     }
     assert!(!setup.inbox.one().silent);
     setup.world.set(A, Faults::default());
@@ -1149,6 +1151,29 @@ fn an_outage_gives_one_warning_and_one_recovery() {
 }
 
 #[test]
+fn startup_rpc_outage_and_recovery_without_a_movement_never_ring() {
+    let mut setup = Setup::new(&[A]);
+    setup.world.set(
+        A,
+        Faults {
+            down: true,
+            ..Faults::default()
+        },
+    );
+    for _ in 0..15 {
+        setup.round();
+        assert!(!setup.monitor.take_alarm());
+    }
+    assert_has(&setup.inbox.one(), &["not watching"]);
+
+    setup.world.set(A, Faults::default());
+    setup.world.mine(5);
+    setup.round();
+    assert_eq!(setup.inbox.one().text, "test: watching again");
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
 fn a_chain_that_stands_still_counts_as_an_outage() {
     let mut setup = started(&[A]);
     for _ in 0..15 {
@@ -1169,6 +1194,7 @@ fn unreadable_logs_are_warned_about_while_balances_stay_watched() {
     );
     for _ in 0..15 {
         setup.round();
+        assert!(!setup.monitor.take_alarm());
         setup.world.mine(5);
     }
     assert_has(
@@ -1183,6 +1209,7 @@ fn unreadable_logs_are_warned_about_while_balances_stay_watched() {
     let messages = setup.inbox.take();
     assert_eq!(messages[0].text, "test: token transfers are readable again");
     assert_has(&messages[1], &[&hash(1)]);
+    assert!(!setup.monitor.take_alarm());
 }
 
 #[test]
