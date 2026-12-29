@@ -340,7 +340,7 @@ fn a_ring_is_loud_and_says_nothing_about_the_wallet() {
         "title": "wallet-watch",
         "body": "A watched wallet moved. Details are in Telegram.",
         "level": "critical",
-        "volume": 5,
+        "volume": 10,
         "call": "1",
         "sound": "alarm",
     });
