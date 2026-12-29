@@ -118,9 +118,28 @@ fn a_restart_repeats_nothing() {
         setup.restart(watched(&[A]), &dir);
         setup.round();
         assert_has(&setup.monitor.balances(), &["6 COIN, 101 USDT"]);
+        assert!(!setup.monitor.take_alarm());
         setup.world.mine(5);
         setup.round();
+        assert!(!setup.monitor.take_alarm());
     }
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
+fn a_restart_with_damaged_state_but_no_movement_never_rings() {
+    let dir = TempDir::new("damaged_quiet");
+    let mut setup = started(&[A], &dir);
+    fs::write(dir.file(), "").unwrap();
+    setup.world.mine(5);
+    setup.restart(watched(&[A]), &dir);
+    setup.round();
+    assert_has(&setup.inbox.one().text, &["cannot use the saved state"]);
+    assert!(!setup.monitor.take_alarm());
+
+    setup.world.mine(5);
+    setup.round();
     setup.inbox.none();
     assert!(!setup.monitor.take_alarm());
 }
