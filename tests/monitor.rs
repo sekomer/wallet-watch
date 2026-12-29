@@ -44,6 +44,59 @@ fn a_quiet_wallet_sends_nothing() {
 }
 
 #[test]
+fn an_outgoing_payment_waits_until_the_block_is_three_deep() {
+    let mut setup = started(&[A]);
+    setup.world.transaction(1003, 1, WALLET, STRANGER, ETHER);
+    setup.world.native(1003, 4 * ETHER, 2);
+    setup.world.mine(2);
+    setup.round();
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+
+    setup.world.mine(1);
+    setup.round();
+    let message = setup.inbox.one();
+    assert!(!message.silent);
+    assert_has(&message, &["OUT 1 COIN, balance 4 COIN", &hash(1)]);
+    assert!(setup.monitor.take_alarm());
+
+    setup.world.mine(5);
+    setup.round();
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
+fn a_tip_movement_that_disappears_before_the_margin_does_not_ring() {
+    let mut setup = started(&[A]);
+    setup.world.native(1003, 4 * ETHER, 2);
+    setup.world.mine(2);
+    setup.round();
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+
+    // A competing branch replaces the tentative block with the original wallet state.
+    setup.world.native(1003, 5 * ETHER, 1);
+    setup.world.mine(1);
+    setup.round();
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
+fn a_removed_token_log_is_not_reported() {
+    let mut setup = started(&[A]);
+    setup
+        .world
+        .transfer(1002, 1, SPAM, STRANGER, WALLET, 12345);
+    setup.world.chain.borrow_mut().logs[0].1["removed"] = serde_json::json!(true);
+    setup.world.mine(5);
+    setup.round();
+    setup.inbox.none();
+    assert!(!setup.monitor.take_alarm());
+}
+
+#[test]
 fn an_outgoing_payment_is_reported_with_its_transaction() {
     let mut setup = started(&[A]);
     setup
