@@ -1277,3 +1277,94 @@ fn hanging_endpoints_take_only_the_time_that_is_left() {
     assert!(took >= time && took < time * 2, "{took:?}");
     assert_eq!(hanging.0.get(), 3, "each network has its turn");
 }
+
+/// Two watched wallets pay `STRANGER`, which pays `THIRD` in between. The one that pays last is the
+/// first in the settings. `last` is the block of its payment. The other one can pay by way of a
+/// contract.
+fn funded_twice(last: u64, by_contract: bool) -> Follow {
+    let mut follow = Follow::new(&[A]);
+    let watch = format!("test:{WALLET}=First,test:{FOURTH}=Second");
+    let watched = watched_list(&[A], &watch, &format!("test:{USDT}=USDT:6"));
+    follow.follower = Follower::new(&watched, follow.setup.now);
+    follow.setup.monitor = wallet_watch::monitor::Monitor::new(watched, follow.setup.now);
+    follow.world().account(FOURTH, 900, 5 * ETHER, 1);
+    follow.round();
+    follow.quiet();
+    let world = follow.world();
+    if by_contract {
+        world.code(ROUTER, CODE);
+        let input = calldata(&[&STRANGER.to_topic()]);
+        world.call(1001, 1, FOURTH, ROUTER, 2 * ETHER, &input);
+        world.move_coin(1001, FOURTH, 0, 2 * ETHER, 1);
+        world.move_coin(1001, STRANGER, 2 * ETHER, 0, 0);
+    } else {
+        world.pay(1001, 1, FOURTH, STRANGER, 2 * ETHER);
+    }
+    world.pay(1002, 2, STRANGER, THIRD, ETHER);
+    world.pay(last, 3, WALLET, STRANGER, ETHER);
+    follow
+}
+
+#[test]
+fn the_earliest_of_two_fundings_in_a_round_is_the_baseline() {
+    // in the newest block of the round, too
+    for (last, by_contract) in [(1003, false), (1005, false), (1003, true)] {
+        let mut follow = funded_twice(last, by_contract);
+        follow.mine(5);
+        assert_eq!(follow.rang, (true, true), "{last}");
+        let text = follow.told();
+        assert_has(&text, &["followed from First, step 1", &hash(2)]);
+        assert_has(&text, &[&following(THIRD)]);
+        assert_eq!(text.matches(&following(STRANGER)).count(), 1, "{text}");
+        assert_lacks(&text, &["trail ends"]);
+        assert_eq!(follow.follower.count(), 2);
+        follow.mine(5);
+        follow.quiet();
+        assert_eq!(follow.rang, (false, false));
+    }
+}
+
+#[test]
+fn dust_from_before_the_funding_changes_nothing() {
+    let mut follow = funded_twice(1003, false);
+    // the earlier payment is not worth following, so what came after it is not either
+    follow
+        .world()
+        .chain
+        .borrow_mut()
+        .replace_value(1, ETHER / 5000);
+    follow.mine(5);
+    assert_eq!(follow.rang, (true, false));
+    let text = follow.told();
+    assert_has(&text, &[&following(STRANGER)]);
+    assert_lacks(&text, &["not followed", &following(THIRD)]);
+}
+
+#[test]
+fn an_earlier_funding_found_later_does_not_ring_again() {
+    let mut follow = Follow::new(&[A]);
+    let world = follow.world();
+    world.transaction(1001, 1, FOURTH, ROUTER, 0);
+    world.move_coin(1001, STRANGER, ETHER, 0, 0);
+    world.usdt_leaves(1001, 1, WALLET, STRANGER, 9 * USDC);
+    world.pay(1002, 2, STRANGER, THIRD, ETHER / 2);
+    world.pay(1003, 3, WALLET, STRANGER, ETHER);
+    // the transfer of the first one cannot be read, the payment can
+    follow.set(Faults {
+        empty_logs: true,
+        ..Faults::default()
+    });
+    follow.mine(5);
+    assert_eq!(follow.rang, (true, false));
+    assert_has(&follow.told(), &[&following(STRANGER)]);
+    follow.mine(5);
+    follow.quiet();
+    follow.set(Faults::default());
+    for _ in 0..3 {
+        follow.mine(5);
+        assert!(!follow.rang.1);
+    }
+    let text = follow.told();
+    assert_lacks(&text, &["now following", "followed from"]);
+    assert_eq!(follow.follower.count(), 1);
+}

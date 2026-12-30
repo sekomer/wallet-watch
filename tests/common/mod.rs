@@ -282,6 +282,13 @@ fn address(value: &Value) -> Address {
 }
 
 impl Chain {
+    /// Makes a transaction worth something else, without a change of any balance.
+    pub fn replace_value(&mut self, seed: u64, value: u64) {
+        let mut all = self.transactions.values_mut().flatten();
+        let transaction = all.find(|it| it["hash"] == hash(seed)).unwrap();
+        transaction["value"] = json!(format!("{value:#x}"));
+    }
+
     fn native_at(&self, address: Address, block: u64) -> (U256, u64) {
         let history = self.native.get(&address);
         history.map_or((U256::ZERO, 0), |history| {

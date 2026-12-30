@@ -48,6 +48,8 @@ struct Followed {
     account: Account,
     /// Transfers up to this block are known or older than the money.
     scanned: u64,
+    /// It is not compared yet, so an earlier payment to it can still change where that starts.
+    is_new: bool,
 }
 
 /// A transaction whose money has been followed.
@@ -360,6 +362,7 @@ impl Follower {
         for (index, account) in members.into_iter().zip(now.accounts) {
             let wallet = &mut self.wallets[index];
             wallet.account = account;
+            wallet.is_new = false;
             if transfers.is_some() {
                 wallet.scanned = block;
             }
@@ -618,7 +621,8 @@ impl Follower {
         let called = sent.to.filter(|_| sent.from == from.address);
         let mut unknown: Vec<Address> = paid.iter().map(|(address, _)| *address).collect();
         unknown.extend(called.filter(|to| !unknown.contains(to) && !self.is_nothing(*to)));
-        unknown.retain(|address| *address != from.address && !self.is_known(*address));
+        unknown
+            .retain(|address| *address != from.address && !self.is_settled(*address, sent.block));
         let mut kinds = self.classify(round, &unknown, block)?;
         let is_called = called.is_some_and(|to| {
             let is_token = self.watched.tokens.iter().any(|token| token.address == to);
@@ -639,7 +643,7 @@ impl Follower {
         let is_cut = named.len() > MAX_NAMED;
         named.truncate(MAX_NAMED);
         let unknown: Vec<Address> = (named.iter().copied())
-            .filter(|address| !self.is_known(*address))
+            .filter(|address| !self.is_settled(*address, sent.block))
             .collect();
         kinds.extend(self.classify(round, &unknown, block)?);
         named.retain(|address| kinds.get(address) != Some(&Destination::Contract));
@@ -660,7 +664,9 @@ impl Follower {
         for (address, too_little) in &paid {
             match (kinds.get(address), too_little) {
                 (Some(Destination::Busy), _) => lines.push(busy_line(*address)),
-                (Some(Destination::Wallet), Some(least)) => lines.push(dust_line(*address, least)),
+                (Some(Destination::Wallet), Some(least)) if !self.is_known(*address) => {
+                    lines.push(dust_line(*address, least));
+                }
                 _ => {}
             }
         }
@@ -679,6 +685,7 @@ impl Follower {
                 match (kinds.get(address), too_little) {
                     // watched or followed already
                     (None, _) => goes_on = true,
+                    (_, Some(_)) if self.is_known(*address) => goes_on = true,
                     (Some(Destination::Busy), _) => lines.push(busy_line(*address)),
                     (_, Some(least)) => lines.push(dust_line(*address, &least)),
                     (_, None) => {
@@ -791,6 +798,14 @@ impl Follower {
             || followed.any(|wallet| wallet.place.address == address)
     }
 
+    /// Whether a payment to the address in this block changes nothing: it is known, and not because
+    /// of a later payment that was found first.
+    fn is_settled(&self, address: Address, block: u64) -> bool {
+        let mut followed = self.wallets.iter();
+        let is_later = |it: &Followed| it.is_new && it.account.block > block;
+        self.is_known(address) && !followed.any(|it| it.place.address == address && is_later(it))
+    }
+
     fn classify(
         &mut self,
         round: Round,
@@ -869,7 +884,8 @@ impl Follower {
         accounts.ok_or_else(|| "no endpoint has the balances".to_owned())
     }
 
-    /// Puts a wallet on the list, unless a limit is reached.
+    /// Puts a wallet on the list, unless a limit is reached. One that is there for a later payment
+    /// is compared from this one on.
     fn add(
         &mut self,
         from: &Place,
@@ -878,6 +894,14 @@ impl Follower {
         is_late: bool,
         lines: &mut Vec<String>,
     ) {
+        let mut wallets = self.wallets.iter_mut();
+        if let Some(wallet) = wallets.find(|wallet| wallet.place.address == address) {
+            if start.block < wallet.account.block {
+                wallet.scanned = start.block;
+                wallet.account = start;
+            }
+            return;
+        }
         let step = from.step + 1;
         if step > MAX_STEPS {
             lines.push(format!(
@@ -911,6 +935,7 @@ impl Follower {
             },
             scanned: start.block,
             account: start,
+            is_new: true,
         });
     }
 
@@ -1023,6 +1048,7 @@ impl Follower {
                 place: Place::from_json(value.get("place")?)?,
                 account: account.at(block, &self.watched.tokens),
                 scanned: value.get("scanned")?.as_u64()?.min(block),
+                is_new: false,
             })
         };
         let message = |value: &Value| {
