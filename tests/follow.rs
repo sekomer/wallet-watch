@@ -1370,6 +1370,27 @@ fn an_earlier_funding_found_later_does_not_ring_again() {
 }
 
 #[test]
+fn networks_without_followed_wallets_take_no_time_from_the_others() {
+    let mut followers: Vec<Follower> = (0..4).map(|_| Follow::new(&[A]).follower).collect();
+    // one with a message that waits is not read either
+    let mut waiting = followed(&[A]);
+    waiting.world().pay(1010, 3, STRANGER, THIRD, ETHER);
+    waiting.setup.inbox.accept.set(Some(0));
+    waiting.mine(5);
+    assert!(!waiting.follower.delivered());
+    followers.push(waiting.follower);
+    followers.insert(1, followed(&[A]).follower);
+    let hanging = Hanging(Default::default());
+    let mut phones = Phones::new(Vec::new());
+    let time = Duration::from_millis(300);
+    let start = Instant::now();
+    poll_all(&mut followers, &hanging, &mut phones, time, time);
+    let took = start.elapsed();
+    assert!(took >= time, "{took:?}");
+    assert_eq!(hanging.0.get(), 1);
+}
+
+#[test]
 fn the_file_of_a_quiet_list_is_kept_fresh_after_a_restart() {
     let dir = TempDir::new("follow_quiet");
     let mut follow = Follow::kept_in(&[A], &dir);

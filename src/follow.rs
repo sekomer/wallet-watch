@@ -198,7 +198,7 @@ impl Follower {
         if !self.delivered() {
             return;
         }
-        if self.wallets.is_empty() && self.leads.is_empty() {
+        if !self.has_work() {
             self.health.idle(now);
             self.logs_health.idle(now);
             return;
@@ -232,6 +232,11 @@ impl Follower {
             Err(problem) => self.unreadable(&problem),
         }
         self.save();
+    }
+
+    /// Whether a round has anything to ask for. While messages wait, it has not.
+    fn has_work(&self) -> bool {
+        self.delivered() && !(self.wallets.is_empty() && self.leads.is_empty())
     }
 
     fn unreadable(&mut self, problem: &str) {
@@ -1087,7 +1092,7 @@ impl Follower {
 }
 
 /// Looks at the followed wallets of all networks within `time`, and rings for them. Each network
-/// gets a fair share of what is left, and none runs into the next ring: the alarm of a watched
+/// that has some gets a fair share of what is left, and none runs into the next ring: the alarm of a watched
 /// wallet must not be late.
 pub fn poll_all(
     followers: &mut [Follower],
@@ -1097,19 +1102,17 @@ pub fn poll_all(
     round_left: Duration,
 ) {
     let start = Instant::now();
-    let count = followers.len();
-    for (index, follower) in followers.iter_mut().enumerate() {
+    let mut waiting = followers.iter().filter(|it| it.has_work()).count();
+    for follower in followers {
         let left = time.saturating_sub(start.elapsed());
         if let Some(ring) = phones.due_in(Instant::now()).filter(|it| *it < LEAST_TIME) {
             phones.rest(ring.min(left), round_left.saturating_sub(start.elapsed()));
         }
         let now = Instant::now();
         let left = time.saturating_sub(start.elapsed());
-        follower.poll(
-            transport,
-            now,
-            now + share(left, count - index, phones.due_in(now)),
-        );
+        let share = share(left, waiting, phones.due_in(now));
+        waiting -= usize::from(follower.has_work());
+        follower.poll(transport, now, now + share);
         if follower.take_alarm() {
             phones.raise(Instant::now());
             phones.rest(Duration::ZERO, round_left.saturating_sub(start.elapsed()));
@@ -1120,7 +1123,7 @@ pub fn poll_all(
 fn share(left: Duration, networks: usize, ring: Option<Duration>) -> Duration {
     // a ring that is due and has not been made was put off to the next round
     let ring = ring.filter(|ring| !ring.is_zero()).unwrap_or(BUDGET);
-    (left / networks as u32).min(ring).min(BUDGET)
+    (left / networks.max(1) as u32).min(ring).min(BUDGET)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1184,6 +1187,7 @@ mod tests {
         let seconds = Duration::from_secs;
         assert_eq!(share(seconds(20), 4, None), seconds(5));
         assert_eq!(share(seconds(20), 1, None), seconds(20));
+        assert_eq!(share(seconds(20), 0, None), seconds(20));
         assert_eq!(share(seconds(59), 1, None), BUDGET);
         assert_eq!(share(seconds(59), 1, Some(seconds(12))), seconds(12));
         assert_eq!(share(seconds(9), 1, Some(Duration::ZERO)), seconds(9));
