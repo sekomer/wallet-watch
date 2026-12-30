@@ -43,6 +43,14 @@ struct Start {
     first: Snapshot,
 }
 
+/// What a round found, between two blocks.
+pub struct Moves {
+    pub movements: Vec<Movement>,
+    pub after: u64,
+    pub to: u64,
+    pub at: Instant,
+}
+
 pub struct Monitor {
     watched: Watched,
     pool: Pool,
@@ -64,6 +72,8 @@ pub struct Monitor {
     outbox: VecDeque<Message>,
     /// A known balance moved and nobody has asked about it yet.
     alarm: bool,
+    /// What the last message about movements was made from.
+    moves: Option<Moves>,
     tokens: HashMap<Address, TokenInfo>,
     rpc_health: Health,
     logs_health: Health,
@@ -86,6 +96,11 @@ impl Health {
     pub(crate) fn good(&mut self, now: Instant) -> bool {
         self.last_good = now;
         std::mem::take(&mut self.warned)
+    }
+
+    /// Nothing was asked for, so the time must not run.
+    pub(crate) fn idle(&mut self, now: Instant) {
+        self.last_good = now;
     }
 
     /// Returns whether it is time for the one warning.
@@ -112,6 +127,7 @@ impl Monitor {
             next: None,
             outbox: VecDeque::new(),
             alarm: false,
+            moves: None,
             tokens: HashMap::new(),
             rpc_health: Health::new(now),
             logs_health: Health::new(now),
@@ -150,7 +166,7 @@ impl Monitor {
             Err(error) => error,
         };
         // without state there is no log query either, so its clock must not run
-        self.logs_health.last_good = now;
+        self.logs_health.idle(now);
         if self.rpc_health.bad(now) {
             self.notice(format!(
                 "{name}: not watching, no working endpoint for {} minutes\nlast problem: {problem}",
@@ -306,7 +322,7 @@ impl Monitor {
         }
         // a quick restart can meet an endpoint that is a few blocks behind the saved state
         if (self.state.as_ref()).is_some_and(|state| now.block <= state.snapshot.block) {
-            self.logs_health.last_good = round.now;
+            self.logs_health.idle(round.now);
             return;
         }
         let (before, coverage, mut reported) = match &self.state {
@@ -318,7 +334,7 @@ impl Monitor {
             None => {
                 let Some((before, from)) = self.look_back(round, &now) else {
                     // no log query in this round, so its clock must not run
-                    self.logs_health.last_good = round.now;
+                    self.logs_health.idle(round.now);
                     return;
                 };
                 (before, Coverage::starting_after(from), HashMap::new())
@@ -340,7 +356,7 @@ impl Monitor {
                 }
             }
             // the old blocks may be the reason, and giving up on them has its own line
-            Some(_) if self.catching_up.is_some() => self.logs_health.last_good = round.now,
+            Some(_) if self.catching_up.is_some() => self.logs_health.idle(round.now),
             Some(error) => {
                 if self.logs_health.bad(round.now) {
                     self.notice(format!(
@@ -392,6 +408,12 @@ impl Monitor {
             );
             self.alarm |= !message.silent;
             self.queue(message);
+            self.moves = Some(Moves {
+                movements,
+                after: before.block,
+                to: now.block,
+                at: round.now,
+            });
         }
 
         if let Some(since) = self.catching_up {
@@ -473,6 +495,11 @@ impl Monitor {
     /// for the message about it to be delivered.
     pub fn take_alarm(&mut self) -> bool {
         std::mem::take(&mut self.alarm)
+    }
+
+    /// What was found since the last call, for whoever wants to know where it went.
+    pub fn take_moves(&mut self) -> Option<Moves> {
+        self.moves.take()
     }
 
     pub fn delivered(&self) -> bool {

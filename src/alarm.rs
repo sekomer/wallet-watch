@@ -99,6 +99,12 @@ impl Phones {
         }
     }
 
+    /// The time until the next ring of any phone.
+    pub fn due_in(&self, now: Instant) -> Option<Duration> {
+        let phones = self.0.iter();
+        phones.filter_map(|phone| phone.alarm.due_in(now)).min()
+    }
+
     /// Rings the phones that are due at `now`, all at the same time.
     pub fn ring_if_due(&mut self, now: Instant) {
         let mut due: Vec<&mut Phone> = self
@@ -134,9 +140,8 @@ impl Phones {
             let rested = now - start;
             let time = time.saturating_sub(rested);
             let round_left = round_left.saturating_sub(rested);
-            let next = self.0.iter().filter_map(|phone| phone.alarm.due_in(now));
-            let Some(wait) = next
-                .min()
+            let Some(wait) = self
+                .due_in(now)
                 .filter(|&wait| wait <= time && wait + TIMEOUT <= round_left)
             else {
                 sleep(time);

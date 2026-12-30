@@ -244,6 +244,19 @@ pub struct Transaction {
     pub value: U256,
 }
 
+/// A transaction with everything that tells where its money went.
+pub struct Sent {
+    pub block: u64,
+    pub from: Address,
+    /// `None` when the transaction creates a contract.
+    pub to: Option<Address>,
+    pub value: U256,
+    pub input: Vec<u8>,
+    /// Otherwise it was undone, and nothing moved.
+    pub succeeded: bool,
+    pub transfers: Vec<Transfer>,
+}
+
 impl Client<'_> {
     /// The same endpoint with less time.
     pub fn with_budget(self, budget: Duration) -> Self {
@@ -285,6 +298,27 @@ impl Client<'_> {
             small(&replies[0], "chain id")?,
             small(&replies[1], "block number")?,
         ))
+    }
+
+    /// The code and the nonce of each address.
+    pub fn codes(&self, addresses: &[Address], block: u64) -> Result<Vec<(Vec<u8>, u64)>> {
+        let calls: Vec<Call> = addresses
+            .iter()
+            .flat_map(|address| {
+                let params = json!([address.to_string(), tag(block)]);
+                let code = Call::new("eth_getCode", params.clone());
+                [code, Call::new("eth_getTransactionCount", params)]
+            })
+            .collect();
+        let replies = self.batch(&calls)?;
+        let codes = replies.chunks(2).map(|replies| {
+            let code = replies[0].as_str().and_then(decode_hex);
+            Ok((
+                code.ok_or(Error::Malformed("code"))?,
+                small(&replies[1], "nonce")?,
+            ))
+        });
+        codes.collect()
     }
 
     pub fn native(&self, address: Address, block: u64) -> Result<(U256, u64)> {
@@ -329,15 +363,52 @@ impl Client<'_> {
 
     /// `Transfer` logs from or to the wallets in an inclusive block range.
     pub fn transfers(&self, wallets: &[Wallet], from: u64, to: u64) -> Result<Vec<Transfer>> {
+        self.transfers_of(Value::Null, wallets, (from, to))
+    }
+
+    /// The same for some contracts only, which endpoints answer that refuse to look at all of them.
+    /// The queries are narrow enough for most free endpoints.
+    pub fn token_transfers(
+        &self,
+        tokens: &[Token],
+        wallets: &[Wallet],
+        from: u64,
+        to: u64,
+    ) -> Result<Vec<Transfer>> {
+        const BLOCKS: u64 = 100;
+        let contracts: Vec<String> = (tokens.iter())
+            .map(|token| token.address.to_string())
+            .collect();
+        let mut transfers = Vec::new();
+        for start in (from..=to).step_by(BLOCKS as usize) {
+            let blocks = (start, to.min(start + BLOCKS - 1));
+            transfers.extend(self.transfers_of(json!(contracts), wallets, blocks)?);
+        }
+        Ok(transfers)
+    }
+
+    /// `contracts` is null for all of them.
+    fn transfers_of(
+        &self,
+        contracts: Value,
+        wallets: &[Wallet],
+        (from, to): (u64, u64),
+    ) -> Result<Vec<Transfer>> {
         let topics: Vec<String> = wallets
             .iter()
             .map(|wallet| wallet.address.to_topic())
             .collect();
-        let replies = self.batch(&[
+        let mut calls = [
             Call::new("eth_blockNumber", json!([])),
             logs_call(from, to, json!([TRANSFER_TOPIC, topics])),
             logs_call(from, to, json!([TRANSFER_TOPIC, null, topics])),
-        ])?;
+        ];
+        if !contracts.is_null() {
+            for call in &mut calls[1..] {
+                call.params[0]["address"] = contracts.clone();
+            }
+        }
+        let replies = self.batch(&calls)?;
         // a node that has not seen the range yet answers with an empty list, not with an error
         if small(&replies[0], "block number")? < to {
             return Err(Error::Malformed("log range: the node is behind"));
@@ -406,6 +477,58 @@ impl Client<'_> {
             .iter()
             .map(parse_transaction)
             .collect()
+    }
+
+    /// The transactions of a block that `wallet` signed, each with its nonce.
+    pub fn signed_by(&self, wallet: Address, block: u64) -> Result<Vec<(u64, String)>> {
+        const MALFORMED: Error = Error::Malformed("transaction");
+        let replies =
+            self.batch(&[Call::new("eth_getBlockByNumber", json!([tag(block), true]))])?;
+        let transactions = replies[0].get("transactions").and_then(Value::as_array);
+        let transactions = transactions.ok_or(Error::Malformed("block"))?.iter();
+        let own = transactions.filter(|transaction| {
+            text(transaction, "from").and_then(Address::parse) == Some(wallet)
+        });
+        own.map(|transaction| {
+            let nonce = small(transaction.get("nonce").ok_or(MALFORMED)?, "transaction")?;
+            Ok((nonce, parse_hash(transaction, "hash").ok_or(MALFORMED)?))
+        })
+        .collect()
+    }
+
+    /// `None` for a transaction that is not known here, or not in a block yet.
+    pub fn sent(&self, hash: &str) -> Result<Option<Sent>> {
+        const MALFORMED: Error = Error::Malformed("transaction");
+        let replies = self.batch(&[
+            Call::new("eth_getTransactionByHash", json!([hash])),
+            Call::new("eth_getTransactionReceipt", json!([hash])),
+        ])?;
+        let [transaction, receipt] = &replies[..] else {
+            return Err(Error::Malformed("batch"));
+        };
+        let block = transaction.get("blockNumber").filter(|it| !it.is_null());
+        let (Some(block), false) = (block, receipt.is_null()) else {
+            return Ok(None);
+        };
+        let Transaction {
+            from, to, value, ..
+        } = parse_transaction(transaction)?;
+        let logs = receipt.get("logs").and_then(Value::as_array);
+        let mut transfers = Vec::new();
+        for log in logs.ok_or(Error::Malformed("receipt"))? {
+            transfers.extend(parse_transfer(log)?);
+        }
+        Ok(Some(Sent {
+            block: small(block, "transaction")?,
+            from,
+            to,
+            value,
+            input: text(transaction, "input")
+                .and_then(decode_hex)
+                .ok_or(MALFORMED)?,
+            succeeded: text(receipt, "status") != Some("0x0"),
+            transfers,
+        }))
     }
 
     /// The raw answers of a token's `symbol()` and `decimals()`; `None` where the call failed.

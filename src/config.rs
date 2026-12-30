@@ -19,6 +19,8 @@ pub struct Config {
     pub poll: Duration,
     /// Where the last seen values are kept between runs. `None` keeps them in memory only.
     pub state_dir: Option<PathBuf>,
+    /// Whether the addresses that get money from a watched wallet are watched too.
+    pub follow: bool,
     pub watched: Vec<Watched>,
 }
 
@@ -180,6 +182,11 @@ impl Config {
         Ok(Self {
             poll: poll_interval(env)?,
             state_dir: env.get("STATE_DIR").map(PathBuf::from),
+            follow: match env.get("FOLLOW") {
+                None | Some("off") => false,
+                Some("on") => true,
+                Some(_) => return Err("FOLLOW must be on or off".to_owned()),
+            },
             watched,
         })
     }
@@ -357,6 +364,19 @@ mod tests {
         for (value, seconds) in [("10", 10), ("30", 30), ("60", 60)] {
             let config = config(&[("WATCH", &watch), ("POLL_SECONDS", value)]).unwrap();
             assert_eq!(config.poll, Duration::from_secs(seconds));
+        }
+    }
+
+    #[test]
+    fn following_is_off_unless_it_is_turned_on() {
+        let watch = format!("ethereum:{ONE}");
+        let follow = |value| config(&[("WATCH", &watch), ("FOLLOW", value)]).map(|it| it.follow);
+        assert!(!config(&[("WATCH", &watch)]).unwrap().follow);
+        for (value, on) in [("", false), ("off", false), ("on", true), (" on\n", true)] {
+            assert_eq!(follow(value), Ok(on), "{value:?}");
+        }
+        for bad in ["yes", "1", "true", "secret"] {
+            assert_eq!(follow(bad), Err("FOLLOW must be on or off".to_owned()));
         }
     }
 

@@ -6,6 +6,7 @@ pub mod amount;
 pub mod bark;
 pub mod config;
 pub mod enrich;
+pub mod follow;
 pub mod monitor;
 pub mod networks;
 pub mod pool;
@@ -13,6 +14,7 @@ pub mod report;
 pub mod rpc;
 pub mod saved;
 pub mod telegram;
+pub mod trail;
 pub mod watch;
 
 /// Writes one log line. Unlike `eprintln!` it does not panic when stderr is closed.
