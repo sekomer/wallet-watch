@@ -10,16 +10,16 @@ use crate::enrich::{self, TokenInfo};
 use crate::log;
 use crate::pool::{Coverage, Pool, Round};
 use crate::report::{self, Details, Since};
-use crate::rpc::Transport;
+use crate::rpc::{Client, Transport};
 use crate::saved::{Saved, SavedAccount, StateDir, StateFile};
 use crate::telegram::{Message, Notifier, split};
-use crate::watch::{Account, Kind, Movement, Snapshot, Transfer, diff};
+use crate::watch::{Kind, Movement, Snapshot, Transfer, diff};
 
 /// No round may hold up the other networks for longer than this.
 const ROUND_BUDGET: Duration = Duration::from_secs(45);
 /// How long an alert may wait for its transaction links.
-const ENRICH_BUDGET: Duration = Duration::from_secs(5);
-const OUTAGE: Duration = Duration::from_secs(600);
+pub(crate) const ENRICH_BUDGET: Duration = Duration::from_secs(5);
+pub(crate) const OUTAGE: Duration = Duration::from_secs(600);
 const MAX_CACHED_TOKENS: usize = 256;
 /// How far back transfers are read after a stop, in look-backs: about six hours. It takes a few
 /// rounds. Coins and TOKENS have no such limit, since their balances are compared.
@@ -69,20 +69,27 @@ pub struct Monitor {
     logs_health: Health,
 }
 
-struct Health {
+pub(crate) struct Health {
     last_good: Instant,
     warned: bool,
 }
 
 impl Health {
+    pub(crate) fn new(now: Instant) -> Self {
+        Self {
+            last_good: now,
+            warned: false,
+        }
+    }
+
     /// Returns whether an earlier warning is over.
-    fn good(&mut self, now: Instant) -> bool {
+    pub(crate) fn good(&mut self, now: Instant) -> bool {
         self.last_good = now;
         std::mem::take(&mut self.warned)
     }
 
     /// Returns whether it is time for the one warning.
-    fn bad(&mut self, now: Instant) -> bool {
+    pub(crate) fn bad(&mut self, now: Instant) -> bool {
         let due = !self.warned && now.saturating_duration_since(self.last_good) >= OUTAGE;
         self.warned |= due;
         due
@@ -92,10 +99,6 @@ impl Health {
 impl Monitor {
     pub fn new(watched: Watched, now: Instant) -> Self {
         let pool = Pool::new(&watched.network, now);
-        let health = || Health {
-            last_good: now,
-            warned: false,
-        };
         Self {
             watched,
             pool,
@@ -110,8 +113,8 @@ impl Monitor {
             outbox: VecDeque::new(),
             alarm: false,
             tokens: HashMap::new(),
-            rpc_health: health(),
-            logs_health: health(),
+            rpc_health: Health::new(now),
+            logs_health: Health::new(now),
         }
     }
 
@@ -211,15 +214,8 @@ impl Monitor {
         let mut accounts = Vec::new();
         for (index, wallet) in self.watched.wallets.iter().enumerate() {
             accounts.push(match saved.accounts.get(&wallet.address) {
-                Some(known) => Account {
-                    block: saved.block,
-                    balance: known.balance,
-                    nonce: known.nonce,
-                    // a new token has nothing to compare with, but its transfers are read
-                    tokens: (self.watched.tokens.iter())
-                        .map(|token| known.tokens.get(&token.address).copied())
-                        .collect(),
-                },
+                // a new token has nothing to compare with, but its transfers are read
+                Some(known) => known.at(saved.block, &self.watched.tokens),
                 None => {
                     self.joined.insert(index, from);
                     let earlier = earlier.as_mut().and_then(Iterator::next);
@@ -375,7 +371,14 @@ impl Monitor {
             block.is_none_or(|block| joined.is_none_or(|joined| block > *joined))
         });
         if !movements.is_empty() {
-            let details = self.look_up(round, &movements);
+            let client = self.pool.client(round).with_budget(ENRICH_BUDGET);
+            let details = look_up(
+                client,
+                &self.watched,
+                &movements,
+                self.resumed,
+                &mut self.tokens,
+            );
             let since = match self.state {
                 None => Since::LookBack,
                 Some(_) if self.resumed => Since::SavedState(before.block),
@@ -416,50 +419,6 @@ impl Monitor {
         self.start = None;
     }
 
-    fn look_up(&mut self, round: Round, movements: &[Movement]) -> Details {
-        let client = self.pool.client(round).with_budget(ENRICH_BUDGET);
-        let mut details = Details::default();
-        for movement in movements {
-            match &movement.kind {
-                Kind::Native {
-                    before: old,
-                    after: new,
-                } => {
-                    let wallet = self.watched.wallets[movement.wallet].address;
-                    let first = (old.block, (old.balance, old.nonce));
-                    let last = (new.block, (new.balance, new.nonce));
-                    let mut changes = enrich::find_changes(client, wallet, first, last);
-                    // after a stop the endpoint may have only the newer part of the blocks
-                    let recent = new.block.saturating_sub(self.watched.network.lookback);
-                    if changes.is_empty()
-                        && self.resumed
-                        && old.block < recent
-                        && let Ok(state) = client.native(wallet, recent)
-                    {
-                        changes = enrich::find_changes(client, wallet, (recent, state), last);
-                    }
-                    details.changes.insert(movement.wallet, changes);
-                }
-                Kind::Unknown { transfer, .. } => {
-                    let token = transfer.token;
-                    if !self.tokens.contains_key(&token)
-                        && let Ok(info) = enrich::token_info(client, token)
-                    {
-                        if self.tokens.len() >= MAX_CACHED_TOKENS {
-                            self.tokens.clear();
-                        }
-                        self.tokens.insert(token, info);
-                    }
-                    if let Some(info) = self.tokens.get(&token) {
-                        details.tokens.insert(token, info.clone());
-                    }
-                }
-                Kind::Token { .. } | Kind::TokenBalance { .. } => {}
-            }
-        }
-        details
-    }
-
     fn notice(&mut self, text: String) {
         log!("warning: {}", text.replace('\n', ", "));
         self.queue(Message {
@@ -497,13 +456,7 @@ impl Monitor {
         };
         let wallets = self.watched.wallets.iter().zip(&state.snapshot.accounts);
         let accounts = wallets.map(|(wallet, account)| {
-            let tokens = self.watched.tokens.iter().zip(&account.tokens);
-            let tokens = tokens.filter_map(|(token, balance)| Some((token.address, (*balance)?)));
-            let account = SavedAccount {
-                balance: account.balance,
-                nonce: account.nonce,
-                tokens: tokens.collect(),
-            };
+            let account = SavedAccount::new(account, &self.watched.tokens);
             (wallet.address, account)
         });
         let saved = Saved {
@@ -550,9 +503,60 @@ impl Monitor {
     }
 }
 
+/// Finds what goes with the movements, as far as `client` gets. `resumed` says that the state from
+/// before them is of an earlier run.
+pub(crate) fn look_up(
+    client: Client,
+    watched: &Watched,
+    movements: &[Movement],
+    resumed: bool,
+    tokens: &mut HashMap<Address, TokenInfo>,
+) -> Details {
+    let mut details = Details::default();
+    for movement in movements {
+        match &movement.kind {
+            Kind::Native {
+                before: old,
+                after: new,
+            } => {
+                let wallet = watched.wallets[movement.wallet].address;
+                let first = (old.block, (old.balance, old.nonce));
+                let last = (new.block, (new.balance, new.nonce));
+                let mut changes = enrich::find_changes(client, wallet, first, last);
+                // after a stop the endpoint may have only the newer part of the blocks
+                let recent = new.block.saturating_sub(watched.network.lookback);
+                if changes.is_empty()
+                    && resumed
+                    && old.block < recent
+                    && let Ok(state) = client.native(wallet, recent)
+                {
+                    changes = enrich::find_changes(client, wallet, (recent, state), last);
+                }
+                details.changes.insert(movement.wallet, changes);
+            }
+            Kind::Unknown { transfer, .. } => {
+                let token = transfer.token;
+                if !tokens.contains_key(&token)
+                    && let Ok(info) = enrich::token_info(client, token)
+                {
+                    if tokens.len() >= MAX_CACHED_TOKENS {
+                        tokens.clear();
+                    }
+                    tokens.insert(token, info);
+                }
+                if let Some(info) = tokens.get(&token) {
+                    details.tokens.insert(token, info.clone());
+                }
+            }
+            Kind::Token { .. } | Kind::TokenBalance { .. } => {}
+        }
+    }
+    details
+}
+
 /// A token that gave no balance this round keeps its last known one, so the next good read is
 /// compared with that and nothing slips through the gap.
-fn keep_known_balances(before: &Snapshot, mut now: Snapshot) -> Snapshot {
+pub(crate) fn keep_known_balances(before: &Snapshot, mut now: Snapshot) -> Snapshot {
     for (old, new) in before.accounts.iter().zip(&mut now.accounts) {
         for (old, new) in old.tokens.iter().zip(&mut new.tokens) {
             *new = new.or(*old);
