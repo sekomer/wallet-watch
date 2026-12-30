@@ -60,14 +60,20 @@ pub struct Faults {
     pub no_blocks: bool,
     /// Has no logs yet for this many of its newest blocks, and does not say so.
     pub index_behind: u64,
+    /// Is too busy for the balances of this address.
+    pub busy_for: Option<Address>,
+    /// Knows no transaction by its hash.
+    pub no_transactions: bool,
 }
 
 pub struct Chain {
     pub head: u64,
     /// Whether every block has a transfer between strangers.
     pub busy: bool,
-    native: BTreeMap<u64, (U256, u64)>,
-    usdt: BTreeMap<u64, U256>,
+    native: HashMap<Address, BTreeMap<u64, (U256, u64)>>,
+    usdt: HashMap<Address, BTreeMap<u64, U256>>,
+    codes: HashMap<Address, String>,
+    failed: Vec<String>,
     pub usdt_is_broken: bool,
     transactions: BTreeMap<u64, Vec<Value>>,
     pub logs: Vec<(u64, Value)>,
@@ -84,22 +90,33 @@ pub fn hash(seed: u64) -> String {
     format!("0x{seed:064x}")
 }
 
+/// A call with a selector and these words.
+pub fn calldata(words: &[&str]) -> String {
+    let words: String = words.iter().map(|word| &word[2..]).collect();
+    format!("0x12345678{words}")
+}
+
 impl World {
     pub fn new() -> Self {
         let chain = Chain {
             head: 1003,
             busy: true,
-            native: BTreeMap::from([(0, (U256::from(5 * ETHER), 1))]),
-            usdt: BTreeMap::from([(0, U256::from(100_000_000))]),
+            native: HashMap::new(),
+            usdt: HashMap::new(),
+            codes: HashMap::new(),
+            failed: Vec::new(),
             usdt_is_broken: false,
             transactions: BTreeMap::new(),
             logs: Vec::new(),
         };
-        Self {
+        let world = Self {
             chain: RefCell::new(chain),
             faults: RefCell::default(),
             calls: RefCell::default(),
-        }
+        };
+        world.native(0, 5 * ETHER, 1);
+        world.usdt(0, 100_000_000);
+        world
     }
 
     pub fn set(&self, url: &'static str, faults: Faults) {
@@ -111,25 +128,43 @@ impl World {
     }
 
     pub fn native(&self, block: u64, balance: u64, nonce: u64) {
-        self.chain
-            .borrow_mut()
-            .native
-            .insert(block, (U256::from(balance), nonce));
+        self.account(WALLET, block, balance, nonce);
+    }
+
+    pub fn account(&self, address: Address, block: u64, balance: u64, nonce: u64) {
+        let mut chain = self.chain.borrow_mut();
+        let history = chain.native.entry(address).or_default();
+        history.insert(block, (U256::from(balance), nonce));
     }
 
     pub fn usdt(&self, block: u64, balance: u64) {
-        self.chain
-            .borrow_mut()
-            .usdt
-            .insert(block, U256::from(balance));
+        self.usdt_of(WALLET, block, balance);
+    }
+
+    pub fn usdt_of(&self, address: Address, block: u64, balance: u64) {
+        let mut chain = self.chain.borrow_mut();
+        let history = chain.usdt.entry(address).or_default();
+        history.insert(block, U256::from(balance));
+    }
+
+    /// Puts a contract at the address, or the delegation of an EIP-7702 account.
+    pub fn code(&self, address: Address, code: &str) {
+        let mut chain = self.chain.borrow_mut();
+        chain.codes.insert(address, code.to_owned());
     }
 
     pub fn transaction(&self, block: u64, seed: u64, from: Address, to: Address, value: u64) {
+        self.call(block, seed, from, to, value, "0x");
+    }
+
+    pub fn call(&self, block: u64, seed: u64, from: Address, to: Address, value: u64, input: &str) {
         let transaction = json!({
             "hash": hash(seed),
             "from": from.to_string(),
             "to": to.to_string(),
             "value": format!("{value:#x}"),
+            "input": input,
+            "blockNumber": format!("{block:#x}"),
         });
         self.chain
             .borrow_mut()
@@ -137,6 +172,45 @@ impl World {
             .entry(block)
             .or_default()
             .push(transaction);
+    }
+
+    /// Changes the coin balance from this block on, as a transfer inside a contract does.
+    pub fn move_coin(&self, block: u64, address: Address, add: u64, take: u64, nonces: u64) {
+        let (balance, nonce) = self.chain.borrow().native_at(address, block);
+        let balance: u64 = balance.to();
+        self.account(address, block, balance + add - take, nonce + nonces);
+    }
+
+    fn move_usdt(&self, block: u64, address: Address, add: u64, take: u64) {
+        let balance: u64 = self.chain.borrow().usdt_at(address, block).to();
+        self.usdt_of(address, block, balance + add - take);
+    }
+
+    /// A payment in coin, with everything it changes.
+    pub fn pay(&self, block: u64, seed: u64, from: Address, to: Address, value: u64) {
+        self.transaction(block, seed, from, to, value);
+        self.move_coin(block, from, 0, value, 1);
+        self.move_coin(block, to, value, 0, 0);
+    }
+
+    /// A payment in USDT that `from` signed, with everything it changes.
+    pub fn pay_usdt(&self, block: u64, seed: u64, from: Address, to: Address, amount: u64) {
+        let input = calldata(&[&to.to_topic(), &format!("0x{amount:064x}")]);
+        self.call(block, seed, from, USDT, 0, &input);
+        self.move_coin(block, from, 0, 0, 1);
+        self.usdt_leaves(block, seed, from, to, amount);
+    }
+
+    /// USDT that goes from one to the other in a transaction that is made elsewhere.
+    pub fn usdt_leaves(&self, block: u64, seed: u64, from: Address, to: Address, amount: u64) {
+        self.transfer(block, seed, USDT, from, to, amount);
+        self.move_usdt(block, from, 0, amount);
+        self.move_usdt(block, to, amount, 0);
+    }
+
+    /// The transaction was included and undone.
+    pub fn fail(&self, seed: u64) {
+        self.chain.borrow_mut().failed.push(hash(seed));
     }
 
     pub fn transfer(
@@ -203,11 +277,51 @@ fn number(value: &Value) -> u64 {
     parse_quantity(value.as_str().unwrap()).unwrap().to()
 }
 
-fn at<T: Copy>(history: &BTreeMap<u64, T>, block: u64) -> T {
-    *history.range(..=block).next_back().unwrap().1
+fn address(value: &Value) -> Address {
+    Address::parse(value.as_str().unwrap()).unwrap()
 }
 
 impl Chain {
+    /// Makes a transaction worth something else, without a change of any balance.
+    pub fn replace_value(&mut self, seed: u64, value: u64) {
+        let mut all = self.transactions.values_mut().flatten();
+        let transaction = all.find(|it| it["hash"] == hash(seed)).unwrap();
+        transaction["value"] = json!(format!("{value:#x}"));
+    }
+
+    fn native_at(&self, address: Address, block: u64) -> (U256, u64) {
+        let history = self.native.get(&address);
+        history.map_or((U256::ZERO, 0), |history| {
+            let known = history.range(..=block).next_back();
+            known.map_or((U256::ZERO, 0), |(_, state)| *state)
+        })
+    }
+
+    fn usdt_at(&self, address: Address, block: u64) -> U256 {
+        let known = |history: &BTreeMap<u64, U256>| {
+            let known = history.range(..=block).next_back();
+            known.map(|(_, balance)| *balance)
+        };
+        self.usdt.get(&address).and_then(known).unwrap_or_default()
+    }
+
+    /// The transactions of a block. A sender's nonces go up to what they are after it.
+    fn transactions_in(&self, block: u64) -> Vec<Value> {
+        let mut transactions = self.transactions.get(&block).cloned().unwrap_or_default();
+        let mut left: HashMap<Address, u64> = HashMap::new();
+        for transaction in &transactions {
+            *left.entry(address(&transaction["from"])).or_default() += 1;
+        }
+        for transaction in &mut transactions {
+            let from = address(&transaction["from"]);
+            let left = left.get_mut(&from).unwrap();
+            let nonce = self.native_at(from, block).1.saturating_sub(*left);
+            transaction["nonce"] = json!(format!("{nonce:#x}"));
+            *left -= 1;
+        }
+        transactions
+    }
+
     fn logs_in(&self, from: u64, to: u64) -> Vec<Value> {
         let own = self
             .logs
@@ -241,21 +355,33 @@ impl Chain {
             "eth_blockNumber" => json!(format!("{:#x}", head - faults.logs_behind)),
             "eth_getBalance" | "eth_getTransactionCount" => {
                 let block = state(&params[1])?;
-                let (balance, nonce) = if params[0] == json!(WALLET.to_string()) {
-                    at(&self.native, block)
-                } else {
-                    (U256::ZERO, 0)
-                };
+                let address = address(&params[0]);
+                if faults.busy_for == Some(address) {
+                    return Err(refused("rate limit exceeded"));
+                }
+                let (balance, nonce) = self.native_at(address, block);
                 match call.method {
                     "eth_getBalance" => json!(format!("{balance:#x}")),
                     _ => json!(format!("{nonce:#x}")),
                 }
             }
+            "eth_getCode" => {
+                state(&params[1])?;
+                let code = self.codes.get(&address(&params[0]));
+                json!(code.map_or("0x", String::as_str))
+            }
+            "eth_getTransactionByHash" if faults.no_transactions => Value::Null,
+            "eth_getTransactionByHash" => {
+                let blocks = self.transactions.keys();
+                let mut all = blocks.flat_map(|block| self.transactions_in(*block));
+                let found = all.find(|transaction| transaction["hash"] == params[0]);
+                found.unwrap_or(Value::Null)
+            }
             "eth_call" => self.contract(params, state)?,
             "eth_getBlockByNumber" if faults.no_blocks => Value::Null,
             "eth_getBlockByNumber" => {
                 let block = number(&params[0]);
-                let mut transactions = self.transactions.get(&block).cloned().unwrap_or_default();
+                let mut transactions = self.transactions_in(block);
                 if params[1] == false {
                     let logs = self.logs_in(block, block);
                     transactions = logs
@@ -268,7 +394,8 @@ impl Chain {
             "eth_getTransactionReceipt" => {
                 let mut logs = self.logs_in(0, self.head);
                 logs.retain(|log| log["transactionHash"] == params[0]);
-                json!({"logs": logs})
+                let failed = self.failed.iter().any(|hash| params[0] == json!(hash));
+                json!({"logs": logs, "status": if failed { "0x0" } else { "0x1" }})
             }
             "eth_getLogs" => self.query_logs(faults, &params[0])?,
             other => panic!("unexpected call {other}"),
@@ -281,15 +408,12 @@ impl Chain {
         let is_usdt = params[0]["to"] == json!(USDT.to_string());
         match &data[..10] {
             "0x70a08231" if self.usdt_is_broken => Ok(json!("0x")),
-            "0x70a08231" if is_usdt && data.ends_with(&WALLET.to_topic()[2..]) => Ok(json!(
-                format!("0x{:064x}", at(&self.usdt, state(&params[1])?))
-            )),
-            "0x70a08231" => Ok(json!(
-                U256::ZERO
-                    .to_be_bytes::<32>()
-                    .iter()
-                    .fold("0x".to_owned(), |hex, byte| format!("{hex}{byte:02x}"))
-            )),
+            "0x70a08231" if is_usdt => {
+                let owner = Address::from_topic(&format!("0x{}", &data[10..])).unwrap();
+                let balance = self.usdt_at(owner, state(&params[1])?);
+                Ok(json!(format!("0x{balance:064x}")))
+            }
+            "0x70a08231" => Ok(json!(format!("0x{:064x}", 0))),
             "0x95d89b41" => Ok(json!(format!("0x{:0<64}", "465245452e4554482e78797a"))), // FREE.ETH.xyz
             "0x313ce567" => Ok(json!(format!("0x{:064x}", 2))),
             other => panic!("unexpected contract call {other}"),
@@ -297,7 +421,8 @@ impl Chain {
     }
 
     fn query_logs(&self, faults: &Faults, filter: &Value) -> Result<Value> {
-        if faults.refuses_logs {
+        let contracts = filter["address"].as_array();
+        if faults.refuses_logs && contracts.is_none() {
             return Err(refused("please specify an address"));
         }
         let (from, to) = (number(&filter["fromBlock"]), number(&filter["toBlock"]));
@@ -324,6 +449,7 @@ impl Chain {
             from,
             to.min(self.head - faults.logs_behind - faults.index_behind),
         );
+        logs.retain(|log| contracts.is_none_or(|any| any.contains(&log["address"])));
         logs.retain(|log| {
             let wanted = filter["topics"].as_array().unwrap().iter().enumerate();
             wanted.into_iter().all(|(position, wanted)| match wanted {

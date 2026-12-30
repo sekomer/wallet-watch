@@ -320,6 +320,28 @@ impl Pool {
         problem.map_or(Ok(None), Err)
     }
 
+    /// Asks the endpoints in turn until one has an answer. `Ok(None)` means that none has it.
+    ///
+    /// This is for what may be missing in one place and known in another, so a failure is not held
+    /// against an endpoint.
+    pub fn ask<T>(
+        &mut self,
+        round: Round,
+        question: impl Fn(Client) -> Result<Option<T>>,
+    ) -> std::result::Result<Option<T>, String> {
+        let mut problem = None;
+        for index in self.order(round.now, |endpoint| endpoint.retry_at) {
+            let verified = self.verify(index, round);
+            let client = round.client(&self.endpoints[index].url);
+            match verified.and_then(|()| question(client)) {
+                Ok(Some(answer)) => return Ok(Some(answer)),
+                Ok(None) => {}
+                Err(error) => problem = Some(format!("{}: {error}", host(client.url))),
+            }
+        }
+        problem.map_or(Ok(None), Err)
+    }
+
     fn read_state_from(
         &mut self,
         index: usize,

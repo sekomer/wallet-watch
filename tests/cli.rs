@@ -34,18 +34,26 @@ fn bad_settings_end_with_one_line_and_status_1() {
     let output = run(&[], &[("WATCH", &watch), ("TELEGRAM_TOKEN", token)]);
     assert_one_line_error(&output, "TELEGRAM_TOKEN");
     assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
+    let output = run(&["--check"], &[("WATCH", &watch), ("FOLLOW", token)]);
+    assert_one_line_error(&output, "FOLLOW must be on or off");
+    assert!(!String::from_utf8_lossy(&output.stderr).contains(token));
 }
 
 #[test]
 fn a_check_without_a_working_endpoint_fails() {
     let network = "ETH|https://scan.example|http://127.0.0.1:1/secret-key";
-    let output = binary(&["--check"], &[("NETWORK_TEST", network), ("WATCH", WATCH)])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("no working endpoint"));
-    let all = [output.stdout, output.stderr].concat();
-    assert!(!String::from_utf8_lossy(&all).contains("secret-key"));
+    for follow in ["off", "on"] {
+        let env = [
+            ("NETWORK_TEST", network),
+            ("WATCH", WATCH),
+            ("FOLLOW", follow),
+        ];
+        let output = binary(&["--check"], &env).output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&output.stdout).contains("no working endpoint"));
+        let all = [output.stdout, output.stderr].concat();
+        assert!(!String::from_utf8_lossy(&all).contains("secret-key"));
+    }
 }
 
 #[test]
