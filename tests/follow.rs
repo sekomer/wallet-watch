@@ -1368,3 +1368,24 @@ fn an_earlier_funding_found_later_does_not_ring_again() {
     assert_lacks(&text, &["now following", "followed from"]);
     assert_eq!(follow.follower.count(), 1);
 }
+
+#[test]
+fn the_file_of_a_quiet_list_is_kept_fresh_after_a_restart() {
+    let dir = TempDir::new("follow_quiet");
+    let mut follow = Follow::kept_in(&[A], &dir);
+    fund(&mut follow);
+    let scanned = || {
+        let file = fs::read(dir.0.join("test.follow")).unwrap();
+        let file: Value = serde_json::from_slice(&file).unwrap();
+        file["wallets"][0]["scanned"].as_u64().unwrap()
+    };
+    follow.restart(watched(&[A]), &dir);
+    let before = scanned();
+    for _ in 0..7 {
+        follow.mine(200);
+    }
+    assert!(scanned() >= before + 1000, "{before} {}", scanned());
+    follow.restart(watched(&[A]), &dir);
+    follow.mine(200);
+    follow.quiet();
+}

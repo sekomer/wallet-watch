@@ -131,7 +131,10 @@ impl Follower {
         self.is_unread = false;
         match self.file.as_ref().map(Store::load) {
             None | Some(Ok(None)) => {}
-            Some(Ok(Some(value))) if self.load(&value).is_some() => {}
+            Some(Ok(Some(value))) if self.load(&value).is_some() => {
+                // from here on it gets old, also when nothing happens
+                self.saved_at = Some(self.now);
+            }
             Some(Ok(Some(_))) => self.start_again("it is damaged"),
             Some(Err(problem)) => self.start_again(&problem),
         }
