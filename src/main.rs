@@ -206,7 +206,7 @@ fn check() -> Result<ExitCode, String> {
         if let Some(follower) = &mut follower {
             follower.note(&mut monitor);
             let now = Instant::now();
-            follower.poll(&transport, now, now + follow::BUDGET);
+            follower.poll(&transport, now, now + follow::BUDGET, &mut || {});
         }
         let followed = follower.iter().flat_map(Follower::queued);
         for message in monitor.queued().chain(followed) {

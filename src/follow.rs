@@ -50,6 +50,22 @@ struct Followed {
     scanned: u64,
     /// It is not compared yet, so an earlier payment to it can still change where that starts.
     is_new: bool,
+    /// What a new one has now. It is read at once, and compared when all payments are known.
+    latest: Option<Account>,
+    /// The phone has rung for what the next comparison will tell.
+    has_rung: bool,
+}
+
+impl Followed {
+    /// Whether it has less than before, and the phone has not rung for that. From then on it has.
+    fn is_ring_due(&mut self, now: &Account) -> bool {
+        let tokens = self.account.tokens.iter().zip(&now.tokens);
+        let mut tokens = tokens.filter_map(|(old, new)| Some(((*old)?, (*new)?)));
+        let has_less = now.nonce > self.account.nonce
+            || now.balance < self.account.balance
+            || tokens.any(|(old, new)| new < old);
+        has_less && !std::mem::replace(&mut self.has_rung, true)
+    }
 }
 
 /// A transaction whose money has been followed.
@@ -83,6 +99,7 @@ pub struct Follower {
     /// There is something the file does not have.
     changed: bool,
     outbox: VecDeque<Message>,
+    /// The last run may have ended before the phone rang.
     alarm: bool,
     /// A message in the outbox is worth waking somebody for.
     ringing: bool,
@@ -193,8 +210,20 @@ impl Follower {
 
     /// Looks at the followed wallets and for new ones, until `deadline`. What it does not get to
     /// waits for the next round.
-    pub fn poll(&mut self, transport: &dyn Transport, now: Instant, deadline: Instant) {
+    ///
+    /// `ring` is called as soon as it shows that money has left a followed wallet. All that is looked
+    /// up about it comes later.
+    pub fn poll(
+        &mut self,
+        transport: &dyn Transport,
+        now: Instant,
+        deadline: Instant,
+        ring: &mut dyn FnMut(),
+    ) {
         self.now = now;
+        if std::mem::take(&mut self.alarm) {
+            ring();
+        }
         if !self.delivered() {
             return;
         }
@@ -222,7 +251,7 @@ impl Follower {
                     if self.health.good(now) {
                         self.notice("watching the followed wallets again");
                     }
-                    self.go_on(round, snapshot, resumed.is_some());
+                    self.go_on(round, snapshot, resumed.is_some(), ring);
                 }
             }
             Ok(None) if self.resumed.is_some() && self.is_ahead(round, known) => {
@@ -260,19 +289,23 @@ impl Follower {
 
     /// Compares and follows in turn, until no new wallet turns up: money can go through several of
     /// them in one round.
-    fn go_on(&mut self, round: Round, mut now: Snapshot, mut resumed: bool) {
+    fn go_on(
+        &mut self,
+        round: Round,
+        mut now: Snapshot,
+        mut resumed: bool,
+        ring: &mut dyn FnMut(),
+    ) {
         let block = now.block;
         self.block = self.block.max(block);
         loop {
-            self.compare(round, now, std::mem::take(&mut resumed));
-            self.resolve_leads(round, block);
-            let new = self.wallets_before(block);
-            if new.wallets.is_empty() {
-                break;
-            }
-            match self.pool.read_history(round, &new, block) {
-                Ok(Some(snapshot)) => now = snapshot,
-                // the next round compares them with what they have now
+            self.compare(round, now, std::mem::take(&mut resumed), ring);
+            self.resolve_leads(round, block, ring);
+            let new = self.wallets.iter().filter(|it| it.account.block < block);
+            let accounts: Option<Vec<Account>> = new.map(|it| it.latest.clone()).collect();
+            match accounts {
+                Some(accounts) if !accounts.is_empty() => now = Snapshot { block, accounts },
+                // the next round compares what could not be read
                 _ => break,
             }
         }
@@ -311,7 +344,7 @@ impl Follower {
 
     /// Reports what happened to the wallets that were last looked at before the block of `now`,
     /// which are the ones it is about.
-    fn compare(&mut self, round: Round, now: Snapshot, resumed: bool) {
+    fn compare(&mut self, round: Round, now: Snapshot, resumed: bool, ring: &mut dyn FnMut()) {
         let block = now.block;
         let group = self.wallets_before(block);
         if group.wallets.is_empty() {
@@ -325,6 +358,14 @@ impl Follower {
             block: accounts.clone().map(|it| it.block).max().unwrap_or(block),
             accounts: accounts.cloned().collect(),
         };
+        // the balances alone tell nearly always, and a slow endpoint must not hold up the ring
+        let mut is_due = false;
+        for (&index, now) in members.iter().zip(&now.accounts) {
+            is_due |= self.wallets[index].is_ring_due(now);
+        }
+        if is_due {
+            ring();
+        }
         let scanned = members.iter().map(|&index| self.wallets[index].scanned);
         let transfers = self.read_transfers(round, &group, scanned.min().unwrap_or(block), block);
 
@@ -340,6 +381,11 @@ impl Follower {
                 before.block = before.block.saturating_sub(1);
             }
         }
+        let loud = movements.iter().any(leaves);
+        let has_rung = |it: &Movement| self.wallets[members[it.wallet]].has_rung;
+        if movements.iter().any(|it| leaves(it) && !has_rung(it)) {
+            ring();
+        }
         if !movements.is_empty() {
             let client = self.pool.client(round).with_budget(ENRICH_BUDGET);
             let details = look_up(client, &group, &movements, resumed, &mut HashMap::new());
@@ -349,9 +395,7 @@ impl Follower {
                 Since::LastRound
             };
             let mut message = report::movements(&group, &now, &movements, &details, since);
-            let loud = movements.iter().any(leaves);
             message.silent = !loud;
-            self.alarm |= loud;
             self.ringing |= loud;
             log!(
                 "{}: {} movements of followed wallets up to block {block}",
@@ -371,6 +415,8 @@ impl Follower {
             let wallet = &mut self.wallets[index];
             wallet.account = account;
             wallet.is_new = false;
+            wallet.latest = None;
+            wallet.has_rung = false;
             if transfers.is_some() {
                 wallet.scanned = block;
             }
@@ -424,7 +470,7 @@ impl Follower {
 
     /// Finds out where the money went, as far as the time goes. What stays open is tried again for
     /// a while.
-    fn resolve_leads(&mut self, round: Round, block: u64) {
+    fn resolve_leads(&mut self, round: Round, block: u64, ring: &mut dyn FnMut()) {
         let mut leads = std::mem::take(&mut self.leads);
         if leads.is_empty() {
             return;
@@ -443,7 +489,9 @@ impl Follower {
                 continue;
             }
             let last_try = waited >= OUTAGE;
+            let known = self.wallets.len();
             let (found, open) = self.resolve(round, block, &lead, last_try, &mut told);
+            self.look_at_new(round, block, known, ring);
             for what in found.into_iter().rev() {
                 leads.push_front(Lead {
                     what,
@@ -477,6 +525,31 @@ impl Follower {
                 OUTAGE.as_secs() / 60,
                 lost.join("\n")
             ));
+        }
+    }
+
+    /// Reads the wallets from `first` on, which have just been found, and rings if a new one has sent
+    /// the money on. The other payments of the round must not hold that up. The comparison itself
+    /// waits for them, as an earlier one can go to the same wallet.
+    fn look_at_new(&mut self, round: Round, block: u64, first: usize, ring: &mut dyn FnMut()) {
+        let new = self.wallets[first..].iter();
+        let new: Vec<Address> = new.map(|wallet| wallet.place.address).collect();
+        if !new.is_empty()
+            && let Ok(Some(accounts)) = self.read(round, &new, block)
+        {
+            for (wallet, account) in self.wallets[first..].iter_mut().zip(accounts) {
+                wallet.latest = Some(account);
+            }
+        }
+        let mut is_due = false;
+        for wallet in self.wallets.iter_mut().filter(|wallet| wallet.is_new) {
+            if let Some(latest) = wallet.latest.take() {
+                is_due |= wallet.is_ring_due(&latest);
+                wallet.latest = Some(latest);
+            }
+        }
+        if is_due {
+            ring();
         }
     }
 
@@ -944,6 +1017,8 @@ impl Follower {
             scanned: start.block,
             account: start,
             is_new: true,
+            latest: None,
+            has_rung: false,
         });
     }
 
@@ -974,11 +1049,6 @@ impl Follower {
         self.ringing &= !self.outbox.is_empty();
         self.save();
         result
-    }
-
-    /// Whether money left a followed wallet since the last call.
-    pub fn take_alarm(&mut self) -> bool {
-        std::mem::take(&mut self.alarm)
     }
 
     pub fn delivered(&self) -> bool {
@@ -1057,6 +1127,8 @@ impl Follower {
                 account: account.at(block, &self.watched.tokens),
                 scanned: value.get("scanned")?.as_u64()?.min(block),
                 is_new: false,
+                latest: None,
+                has_rung: false,
             })
         };
         let message = |value: &Value| {
@@ -1112,11 +1184,10 @@ pub fn poll_all(
         let left = time.saturating_sub(start.elapsed());
         let share = share(left, waiting, phones.due_in(now));
         waiting -= usize::from(follower.has_work());
-        follower.poll(transport, now, now + share);
-        if follower.take_alarm() {
+        follower.poll(transport, now, now + share, &mut || {
             phones.raise(Instant::now());
             phones.rest(Duration::ZERO, round_left.saturating_sub(start.elapsed()));
-        }
+        });
     }
 }
 

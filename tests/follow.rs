@@ -3,13 +3,17 @@
 mod common;
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use common::*;
 use serde_json::{Value, json};
 use wallet_watch::address::Address;
 use wallet_watch::alarm::Phones;
-use wallet_watch::config::Watched;
+use wallet_watch::bark::Bark;
+use wallet_watch::config::{BarkSettings, Watched};
 use wallet_watch::follow::{Follower, poll_all};
 use wallet_watch::rpc::{Call, Error, Result, Transport};
 use wallet_watch::saved::StateDir;
@@ -75,8 +79,11 @@ impl Follow {
         let Setup {
             world, inbox, now, ..
         } = &mut self.setup;
-        self.follower.poll(world, *now, Instant::now() + time);
-        self.rang.1 = self.follower.take_alarm();
+        let rang = &mut self.rang.1;
+        *rang = false;
+        let deadline = Instant::now() + time;
+        self.follower
+            .poll(world, *now, deadline, &mut || *rang = true);
         let _ = self.follower.deliver(inbox);
     }
 
@@ -1409,4 +1416,136 @@ fn the_file_of_a_quiet_list_is_kept_fresh_after_a_restart() {
     follow.restart(watched(&[A]), &dir);
     follow.mine(200);
     follow.quiet();
+}
+
+/// Answers like the world, but never comes back from some calls.
+struct Stuck<'a> {
+    world: &'a World,
+    on: fn(&Call) -> bool,
+    since: std::cell::Cell<Option<Instant>>,
+}
+
+impl Transport for Stuck<'_> {
+    fn send(&self, url: &str, calls: &[Call], timeout: Duration) -> Result<Vec<Result<Value>>> {
+        if !calls.iter().any(self.on) {
+            return self.world.send(url, calls, timeout);
+        }
+        self.since.set(self.since.get().or(Some(Instant::now())));
+        std::thread::sleep(timeout);
+        Err(Error::Transport("timeout".to_owned()))
+    }
+}
+
+/// Accepts one push and tells when it came.
+fn phone() -> (Phones, Receiver<Instant>) {
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let api = format!("http://{}", server.local_addr().unwrap());
+    let settings = BarkSettings {
+        token: "not-a-real-key".to_owned(),
+        name: None,
+    };
+    let (tell, rang) = channel();
+    std::thread::spawn(move || {
+        let (mut connection, _) = server.accept().unwrap();
+        let at = Instant::now();
+        let mut request = Vec::new();
+        while !request.ends_with(b"}") {
+            let mut byte = [0];
+            connection.read_exact(&mut byte).unwrap();
+            request.push(byte[0]);
+        }
+        let reply = r#"{"code":200}"#;
+        let head = format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", reply.len());
+        connection.write_all((head + reply).as_bytes()).unwrap();
+        tell.send(at).unwrap();
+    });
+    (Phones::new(vec![Bark::new(&api, settings)]), rang)
+}
+
+#[test]
+fn a_ring_does_not_wait_for_what_is_looked_up_about_the_move() {
+    // the transfers, the links of the message, and the destination
+    let stuck: [fn(&Call) -> bool; 3] = [
+        |call| call.method == "eth_getLogs",
+        |call| call.method == "eth_getBlockByNumber",
+        |call| call.method == "eth_getTransactionByHash",
+    ];
+    for (index, on) in stuck.into_iter().enumerate() {
+        let mut follow = followed(&[A]);
+        follow.world().pay(1010, 3, STRANGER, THIRD, ETHER);
+        follow.setup.world.mine(5);
+        rings_before_it_is_stuck(&mut follow, on, index);
+        assert_has(&follow.told(), &["OUT 1 COIN"]);
+    }
+}
+
+#[test]
+fn a_ring_for_a_later_hop_does_not_wait_either() {
+    let mut follow = Follow::new(&[A]);
+    follow.world().pay(1001, 1, WALLET, STRANGER, 2 * ETHER);
+    follow.world().pay(1002, 2, STRANGER, THIRD, ETHER);
+    follow.setup.world.mine(5);
+    follow.watch();
+    follow.told();
+    // where the first payment went is found, and the second one hangs
+    let second =
+        |call: &Call| call.method == "eth_getTransactionByHash" && call.params[0] == json!(hash(2));
+    rings_before_it_is_stuck(&mut follow, second, 0);
+    assert_has(&follow.told(), &[&following(STRANGER), "OUT 1 COIN"]);
+}
+
+#[test]
+fn a_ring_does_not_wait_for_the_other_payments_of_the_round() {
+    let mut follow = Follow::new(&[A]);
+    follow.world().pay(1001, 1, WALLET, STRANGER, 2 * ETHER);
+    follow.world().pay(1002, 2, STRANGER, THIRD, ETHER);
+    follow.world().pay(1003, 3, WALLET, FOURTH, ETHER);
+    follow.setup.world.mine(5);
+    follow.watch();
+    follow.told();
+    let last =
+        |call: &Call| call.method == "eth_getTransactionByHash" && call.params[0] == json!(hash(3));
+    rings_before_it_is_stuck(&mut follow, last, 0);
+    assert_has(&follow.told(), &[&following(STRANGER), "OUT 1 COIN"]);
+    // the rest comes with the next round, and does not ring for the same again
+    follow.mine(5);
+    assert_eq!(follow.rang, (false, false));
+    let text = follow.told();
+    assert_has(&text, &[&following(THIRD), &following(FOURTH)]);
+    assert_lacks(&text, &["OUT 1 COIN"]);
+}
+
+/// Looks once at the followed wallets, with little time, and delivers.
+fn rings_before_it_is_stuck(follow: &mut Follow, on: fn(&Call) -> bool, case: usize) {
+    let (mut phones, rang) = phone();
+    let stuck = Stuck {
+        world: &follow.setup.world,
+        on,
+        since: Default::default(),
+    };
+    let (time, round_left) = (Duration::from_millis(500), Duration::from_secs(60));
+    let followers = std::slice::from_mut(&mut follow.follower);
+    poll_all(followers, &stuck, &mut phones, time, round_left);
+    let rang = rang.recv_timeout(Duration::from_secs(1));
+    let (rang, stuck) = (rang.expect("no ring"), stuck.since.get().unwrap());
+    assert!(rang < stuck, "case {case}: {:?} late", rang - stuck);
+    // one ring, and the next one is not due before its time
+    assert!(phones.due_in(Instant::now()).unwrap() > Duration::from_secs(30));
+    follow.follower.deliver(&follow.setup.inbox).unwrap();
+}
+
+#[test]
+fn one_move_rings_once() {
+    // it shows when the wallet is found, when it is compared, and by its transfer
+    let mut follow = Follow::new(&[A]);
+    follow.world().pay_usdt(1001, 1, WALLET, STRANGER, 9 * USDC);
+    follow.world().pay_usdt(1002, 2, STRANGER, THIRD, 9 * USDC);
+    follow.setup.world.mine(5);
+    follow.watch();
+    let Setup { world, now, .. } = &follow.setup;
+    let mut rings = 0;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let follower = &mut follow.follower;
+    follower.poll(world, *now, deadline, &mut || rings += 1);
+    assert_eq!(rings, 1);
 }
