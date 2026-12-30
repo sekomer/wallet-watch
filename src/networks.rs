@@ -144,7 +144,10 @@ pub fn built_in() -> Vec<Network> {
             "ETH",
             "https://megaeth.blockscout.com",
             300,
-            &["https://mainnet.megaeth.com/rpc"],
+            &[
+                "https://mainnet.megaeth.com/rpc",
+                "https://rpc-megaeth-mainnet.globalstake.io",
+            ],
         ),
         network(
             "optimism",
@@ -183,7 +186,35 @@ pub fn built_in() -> Vec<Network> {
             "SEI",
             "https://seiscan.io",
             650,
-            &["https://evm-rpc.sei-apis.com"],
+            &[
+                "https://evm-rpc.sei-apis.com",
+                "https://sei-evm-rpc.stakeme.pro",
+                "https://evm-rpc-sei.stingray.plus",
+                // log queries over 100 blocks at most
+                "https://rpc.sentio.xyz/sei",
+                // refuses log queries without a contract address; good for balances
+                "https://sei-evm-rpc.publicnode.com",
+            ],
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+    use crate::rpc::host;
+
+    #[test]
+    fn every_network_has_a_spare_endpoint_on_another_host() {
+        for network in built_in() {
+            let hosts: HashSet<&str> = network.rpcs.iter().map(|url| host(url)).collect();
+            assert!(hosts.len() >= 2, "{} has no spare", network.name);
+            assert_eq!(hosts.len(), network.rpcs.len(), "{}", network.name);
+            for url in &network.rpcs {
+                assert!(url.starts_with("https://"), "{url}");
+            }
+        }
+    }
 }
